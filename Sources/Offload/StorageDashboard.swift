@@ -5,7 +5,9 @@ struct StorageDashboard: View {
     let root: URL?
     let snapshot: Snapshot?
     @Binding var survey: ApplicationSurvey?
-    @State private var trail: [URL] = []
+    @Binding var trail: [URL]
+    let explore: (URL, Bool) -> Void
+    @State private var detailed = false
     @State private var breakdown: FolderBreakdown?
     @State private var scanning = false
     @State private var failure: String?
@@ -39,8 +41,9 @@ struct StorageDashboard: View {
                 .font(.caption).foregroundStyle(.secondary)
         }
         .sheet(item: $upload) { BackupReview(selection: $0) }
+        .onChange(of: library.catalog?.accountKey) { upload = nil }
         .task(id: folder) {
-            breakdown = nil
+            breakdown = nil; failure = nil
             guard let snapshot, let folder else { return }
             let task = Task.detached(priority: .utility) { try FolderBreakdown(snapshot: snapshot, folder: folder) }
             do {
@@ -85,13 +88,24 @@ struct StorageDashboard: View {
         if let snapshot, let folder {
             HStack {
                 Button("Up", systemImage: "arrow.up") { trail.removeLast() }.disabled(trail.isEmpty)
+                Menu("Path") {
+                    if let root { Button(root.path) { trail.removeAll() } }
+                    ForEach(trail.indices, id: \.self) { i in
+                        Button(trail[i].lastPathComponent) { trail = Array(trail.prefix(i + 1)) }
+                    }
+                }.fixedSize()
                 Text(folder.path).lineLimit(1).truncationMode(.middle).help(folder.path)
                 Spacer()
+                Toggle("Details", isOn: $detailed).toggleStyle(.button)
                 if let breakdown { Text(bytes(breakdown.bytes)).font(.headline) }
             }
             Text("Indexed files only · \(snapshot.skipped) skipped or inaccessible in scan · \(snapshot.date.formatted())")
                 .font(.caption).foregroundStyle(.secondary)
-            if let breakdown { ranking(breakdown.groups) } else { ProgressView() }
+            if let breakdown {
+                if detailed {
+                    FolderDetails(breakdown: breakdown, explore: explore, descend: { trail.append($0) }).id(folder)
+                } else { ranking(breakdown.groups) }
+            } else if failure == nil { ProgressView() }
         } else {
             ContentUnavailableView("Choose a folder or scan this Mac", systemImage: "folder")
         }
@@ -102,7 +116,7 @@ struct StorageDashboard: View {
             BackupReviewPanel(snapshot: snapshot)
         }
         if let survey {
-            Text("Potential cache savings: \(bytes(survey.estimatedBytes))").font(.title2.bold())
+            Text("Cache allocation for review: \(bytes(survey.estimatedBytes))").font(.title2.bold())
             Text("Allocated bytes in known package caches with one link. APFS sharing can reduce actual savings. Nothing is deleted.")
                 .foregroundStyle(.secondary)
             ranking(survey.locations.filter { $0.kind != .application && $0.kind != .cache })
@@ -121,8 +135,11 @@ struct StorageDashboard: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(item.url.path).font(.caption).textSelection(.enabled)
                     Text(item.kind.explanation)
-                    if item.estimatedBytes > 0 { Text("Potential savings: \(bytes(item.estimatedBytes))").foregroundStyle(.teal) }
+                    if item.estimatedBytes > 0 { Text("Allocation for review: \(bytes(item.estimatedBytes))") }
                     HStack {
+                        if item.kind == .folder || item.kind == .directFiles {
+                            Button("Explore Files") { explore(item.url, item.kind == .directFiles) }
+                        }
                         if item.kind == .folder {
                             Button("Open breakdown") { trail.append(item.url) }
                             Button("Back Up…") { upload = BackupSelection(urls: [item.url], scope: root) }

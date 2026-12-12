@@ -1,33 +1,50 @@
 import SwiftUI
 import QuickLook
-import Charts
 import OffloadCore
 
 func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount:n,countStyle:.file) }
-enum SectionName: String, CaseIterable, Identifiable {
-    case overview = "Overview", analysis = "Smart Storage", explorer = "Storage Explorer", projects = "Music Projects", media = "Media Library", review = "Installer Review", duplicates = "Duplicates", cloud = "Cloud Archive"
-    case transfers = "Transfers"
-    var id: Self { self }
-    var icon: String { switch self { case .overview: "chart.bar"; case .analysis: "chart.bar.xaxis"; case .explorer: "internaldrive"; case .projects: "pianokeys"; case .media: "photo.on.rectangle"; case .review: "shippingbox"; case .duplicates: "square.on.square"; case .cloud: "icloud"; case .transfers: "arrow.up.arrow.down" } }
-}
 struct OffloadApp: App {
-    var body: some Scene { WindowGroup("Offload") { Workspace() }.defaultSize(width:1040,height:680) }
+    @AppStorage("menuBar") private var menuBar = false
+    var body: some Scene {
+        WindowGroup("Offload", id: "workspace", for: String.self) { initial in
+            Workspace(start: initial.wrappedValue.flatMap(SectionName.init(rawValue:)) ?? .overview)
+        }
+            .defaultSize(width: 1040, height: 680).commands { WorkspaceCommands() }
+        Settings { OffloadSettings() }
+        Window("Offload Help", id: "help") { OffloadHelp() }.defaultSize(width: 510, height: 420)
+        MenuBarExtra("Offload", systemImage: "externaldrive", isInserted: $menuBar) { Companion() }
+    }
 }
+
+struct WorkspaceRoute {
+    var page: SectionName = .overview
+    var query = ExplorerQuery()
+    var group: StorageRecommendation?
+    var projectScope: String?
+    var selected = Set<String>()
+    var anchor: String?
+    var trail: [URL] = []
+}
+
 struct Workspace: View {
+    init(start: SectionName) {
+        _route = State(initialValue: WorkspaceRoute(page: start))
+    }
     @State private var root: URL?
     @State private var snapshot: Snapshot?
     @State private var survey: ApplicationSurvey?
-    @State private var page: SectionName? = .overview
-    @State private var query = ""
+    @State private var route = WorkspaceRoute()
+    @State private var back: [WorkspaceRoute] = []
+    @State private var forward: [WorkspaceRoute] = []
+    @State private var compared = Set<String>()
+    @State private var previewScope: URL?
+    @AppStorage("restoreScope") private var restoreScope = true
+    @AppStorage("introduced") private var introduced = false
     @State private var message = ""
     @State private var worker: Task<Snapshot,Error>?
     @State private var preview: URL?
     @State private var duplicates: [[Entry]] = []
     @State private var hashing = false
-    @State private var category = ""
-    @State private var ordering = "Largest first"
-    @State private var reviewOnly = false
-    @State private var selected: Set<String> = []
     @State private var upload: BackupSelection?
     private let library = CloudLibrary.shared
     private func database() throws -> Index {
@@ -35,64 +52,66 @@ struct Workspace: View {
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
         return Index(path:dir.appendingPathComponent("Index.sqlite").path)
     }
-    var visible: [Entry] {
-        (snapshot?.entries ?? []).filter { e in
-            (!reviewOnly || e.advice.hasPrefix("Archive candidate")) && (query.isEmpty || e.url.path.localizedCaseInsensitiveContains(query)) && (category.isEmpty || e.category == category) &&
-            (page != .projects || e.project != nil) && (page != .review || e.category == "Installers") && (page != .media || ["Images","Audio","Video"].contains(e.category))
-        }.sorted {
-            switch ordering {
-            case "Largest first": return $0.size > $1.size
-            case "Least recently accessed": return ($0.accessed ?? .distantFuture) < ($1.accessed ?? .distantFuture)
-            default: return $0.id.localizedStandardCompare($1.id) == .orderedAscending
-            }
+    private var page: SectionName { route.page }
+    private var destination: Binding<SectionName?> {
+        Binding(get: { page }, set: { if let next = $0, next != page { visit(WorkspaceRoute(page: next)) } })
+    }
+    private func visit(_ next: WorkspaceRoute) {
+        back = Array((back + [route]).suffix(32)); forward = []; route = next
+        preview = nil
+    }
+    private func navigate(_ previous: Bool) {
+        if previous, let next = back.popLast() { forward.append(route); route = next }
+        else if !previous, let next = forward.popLast() { back.append(route); route = next }
+        preview = nil
+    }
+    private func explore(_ folder: URL, direct: Bool) {
+        var next = WorkspaceRoute(page: .explorer)
+        next.query.folder = folder; next.query.direct = direct
+        visit(next)
+    }
+    private var busy: Bool { worker != nil || hashing }
+    private func refresh() {
+        if page == .cloud { library.run("Refreshing catalog…") { try await library.refresh() } }
+        else if let root, !busy { scan(root) }
+    }
+    private var canRefresh: Bool {
+        page == .cloud ? library.signedIn && library.job == nil : page != .transfers && root != nil && !busy
+    }
+    private func showPreview(_ entry: Entry) {
+        if preview == entry.url { preview = nil; return }
+        releasePreview()
+        if let root, root.startAccessingSecurityScopedResource() { previewScope = root }
+        guard entry.availableLocally else {
+            releasePreview(); message = "File unavailable or changed. Choose Folder to renew access or rescan."; return
         }
+        preview = entry.url
+    }
+    private func releasePreview() {
+        previewScope?.stopAccessingSecurityScopedResource(); previewScope = nil
     }
     var body: some View {
         NavigationSplitView {
-            List(selection:$page) {
-                Section("Workspace") {
-                    ForEach(SectionName.allCases.filter { $0 != .cloud && $0 != .transfers }) { item in
-                        Label(item.rawValue,systemImage:item.icon).tag(item)
-                    }
-                }
-                Section("Cloud") {
-                    Label(SectionName.cloud.rawValue,systemImage:"icloud").tag(SectionName.cloud)
-                    Label(SectionName.transfers.rawValue,systemImage:SectionName.transfers.icon).tag(SectionName.transfers)
-                }
-            }.listStyle(.sidebar).navigationSplitViewColumnWidth(min:176,ideal:200)
-            .navigationTitle("Offload")
+            WorkspaceSidebar(page: destination)
         } detail: {
             VStack(alignment:.leading,spacing:16) {
-                Text(page?.rawValue ?? "Overview").font(.largeTitle.bold())
                 if page == .cloud { CloudView() }
                 else if page == .transfers { TransfersView() }
                 else if page == .analysis {
-                    StorageDashboard(root: root, snapshot: snapshot, survey: $survey).id(snapshot?.date)
+                    StorageDashboard(root: root, snapshot: snapshot, survey: $survey, trail: $route.trail, explore: explore).id(snapshot?.date)
                 } else if let snapshot {
-                    Text(root?.path ?? "").foregroundStyle(.secondary).textSelection(.enabled)
-                    if page == .overview {
-                        let groups = Dictionary(grouping:snapshot.entries,by: \.category).mapValues { $0.reduce(Int64(0)) { $0 + $1.size } }
-                        let candidates = snapshot.entries.filter { $0.advice.hasPrefix("Archive candidate") }
-                        ScrollView { VStack(alignment:.leading,spacing:14) {
-                        Button("Explore large folders and app caches", systemImage: "chart.bar.xaxis") { page = .analysis }
-                        if !candidates.isEmpty {
-                            Button("Review \(candidates.count) older media files for archival?") { reviewOnly = true; category = ""; query = ""; page = .explorer }
-                        }
-                        Text("Indexed storage").font(.title2)
-                        Chart(groups.keys.sorted(),id: \.self) { key in BarMark(x:.value("Logical bytes",groups[key] ?? 0),y:.value("Category",key)).foregroundStyle(CategoryButton.appearance(key).1) }.frame(height:160)
-                        LazyVGrid(columns:[GridItem(.adaptive(minimum:165))],spacing:8) {
-                            ForEach(groups.keys.sorted(),id: \.self) { key in
-                                CategoryButton(name:key,size:bytes(groups[key] ?? 0)) {
-                                    reviewOnly = false; query = ""; page = .explorer; category = key
-                                }
-                            }
-                        }
-                        if let root, let v = try? root.resourceValues(forKeys:[.volumeAvailableCapacityKey,.volumeTotalCapacityKey]) { Text("\(bytes(Int64(v.volumeAvailableCapacity ?? 0))) available of \(bytes(Int64(v.volumeTotalCapacity ?? 0)))") }
-                        Text("\(snapshot.entries.count) files · \(snapshot.skipped) skipped or inaccessible · \(snapshot.date.formatted())").font(.caption)
-                        }.padding(2) }
+                    Text(root?.path ?? "").foregroundStyle(.secondary).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                    if worker != nil { Label("Showing the previous completed scan", systemImage: "clock") }
+                    if page == .overview || page == .recommendations {
+                        GuidedHome(snapshot: snapshot, root: root, page: destination) { group, filter in
+                            var next = WorkspaceRoute(page: .explorer, group: group)
+                            next.query.members = group?.members
+                            if !filter.isEmpty { next.query.kinds = [filter] }
+                            visit(next)
+                        }.id(snapshot.date)
                     } else if page == .duplicates {
                         Button("Compare same-sized files") {
-                            hashing = true
+                            hashing = true; compared = []
                             let folder = root
                             Task {
                                 defer { hashing = false }
@@ -105,70 +124,140 @@ struct Workspace: View {
                                     message = "\(duplicates.count) byte-identical groups. Shared APFS extents may reduce reclaimable space."
                                 } catch { message = error.localizedDescription }
                             }
-                        }.disabled(hashing)
-                        List { ForEach(duplicates.indices,id: \.self) { i in Section("Identical content · "+bytes(duplicates[i][0].size)) { ForEach(duplicates[i]) { row($0) } } } }
+                        }.disabled(hashing || worker != nil)
+                        if hashing { ProgressView("Comparing file contents…") }
+                        duplicateBrowser
                     } else {
-                        HStack { TextField("Search paths",text:$query); Picker("Sort",selection:$ordering) { ForEach(["Largest first","Name","Least recently accessed"],id: \.self) { Text($0) } }; if reviewOnly { Button("Show all files") { reviewOnly = false } }; if !category.isEmpty { Button("Clear "+category) { category = "" } } }
-                        if page == .projects {
-                            let groups = Dictionary(grouping:visible) { $0.project ?? "" }
-                            List(groups.keys.sorted(),id: \.self) { key in DisclosureGroup(URL(fileURLWithPath:key).lastPathComponent+" · "+String(groups[key]?.count ?? 0)+" files") { ForEach(groups[key] ?? []) { row($0) } } }
-                        } else {
-                            if page == .explorer {
-                                HStack {
-                                    Button("Save to Google Drive…") {
-                                        upload = BackupSelection(urls: visible.filter { selected.contains($0.id) }.map(\.url), scope: root)
-                                    }.disabled(selected.isEmpty || library.job != nil)
-                                    Button("Choose Files or Folders…") { upload = BackupSelection.choose() }
-                                    Button("Check Backups") { library.verify(library.catalog?.versions ?? []) }
-                                        .disabled(library.catalog == nil || library.job != nil)
-                                }
-                            }
-                            List(visible, selection: $selected) { row($0).tag($0.id) }
-                        }
+                        Explorer(snapshot: snapshot, root: root, route: $route, upload: $upload,
+                                 message: $message, preview: showPreview, visit: visit, refresh: refresh,
+                                 canRefresh: canRefresh).id(page)
                     }
                 } else {
-                    ScanPanel(scanning:worker != nil,progress:message) {
+                    ScanPanel(scanning: worker != nil, progress: message, choose: choose, introduced: $introduced) {
                         if let worker { worker.cancel() } else { scanMac() }
                     }
                 }
                 Spacer()
-                if !message.isEmpty && (snapshot != nil || worker == nil || page == .cloud) { Text(message).foregroundStyle(.secondary).accessibilityLabel(message) }
-            }.padding(24).quickLookPreview($preview)
+                HStack {
+                    if !message.isEmpty && (snapshot != nil || worker == nil) { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
+                    Spacer()
+                    if page != .transfers, let active = library.transfers.first(where: { $0.state.active }) {
+                        Button("\(active.state.rawValue.capitalized) · \(bytes(active.bytes)) / \(bytes(active.total))") { destination.wrappedValue = .transfers }
+                    }
+                }.font(.caption)
+            }.padding(16).quickLookPreview($preview).navigationTitle(page.rawValue)
         }.sheet(item: $upload) { BackupReview(selection: $0) }
-        .onChange(of: page) { selected.removeAll() }
-        .onChange(of: query) { selected.removeAll() }
+        .onChange(of: preview) { if preview == nil { releasePreview() } }
+        .onChange(of: route.selected) { preview = nil }
+        .onDisappear { releasePreview() }
+        .onChange(of: library.catalog?.accountKey) {
+            upload = nil; invalidateHistory()
+        }
+        .focusedSceneValue(\.workspaceActions, WorkspaceActions(choose: busy ? nil : choose, scan: busy ? nil : scanMac,
+            refresh: canRefresh ? refresh : nil, back: back.isEmpty ? nil : { navigate(true) },
+            forward: forward.isEmpty ? nil : { navigate(false) }, go: { destination.wrappedValue = $0 }))
         .onAppear { library.open() }.toolbar {
-            Button("Scan This Mac",systemImage:"internaldrive",action:scanMac).disabled(worker != nil || hashing)
-            Button("Choose Folder",systemImage:"folder.badge.plus",action:choose).disabled(worker != nil || hashing)
+            ToolbarItemGroup(placement: .navigation) {
+                Button("Back", systemImage: "chevron.backward") { navigate(true) }.disabled(back.isEmpty)
+                Button("Forward", systemImage: "chevron.forward") { navigate(false) }.disabled(forward.isEmpty)
+            }
+            if page != .cloud && page != .transfers {
+                Button("Choose Folder",systemImage:"folder.badge.plus",action:choose).disabled(worker != nil || hashing)
+                Button("Scan This Mac",systemImage:"internaldrive",action:scanMac).disabled(worker != nil || hashing)
+            }
             if let worker { Button("Cancel scan") { worker.cancel() } }
-            else if let root { Button("Rescan",systemImage:"arrow.clockwise") { scan(root) }.disabled(hashing) }
+            else if let root, page != .cloud && page != .transfers {
+                Button("Rescan",systemImage:"arrow.clockwise") { scan(root) }.disabled(hashing)
+            }
         }.task {
+            guard restoreScope, root == nil else { return }
             if UserDefaults.standard.bool(forKey:"wholeMac") {
                 let disk = URL(fileURLWithPath:"/",isDirectory:true); root = disk
-                do { snapshot = try await database().load(disk) } catch { message = error.localizedDescription }; return
+                await loadSnapshot(disk); return
             }
             guard let data = UserDefaults.standard.data(forKey:"folder") else { return }
             do {
                 var stale = false
                 let url = try URL(resolvingBookmarkData:data,options:[.withSecurityScope,.withoutUI],relativeTo:nil,bookmarkDataIsStale:&stale)
                 guard !stale else { message = "Select the folder again to renew access."; return }
-                root = url; snapshot = try await database().load(url)
+                root = url; await loadSnapshot(url)
             } catch { message = error.localizedDescription }
         }
     }
+    private func loadSnapshot(_ url: URL) async {
+        do {
+            let saved = try await database().load(url)
+            if root == url, worker == nil, snapshot == nil, !Task.isCancelled { snapshot = saved }
+        } catch { if root == url, worker == nil { message = error.localizedDescription } }
+    }
+
+    private func invalidateHistory() {
+        if upload?.guided != nil { upload = nil }
+        back = []; forward = []; preview = nil; route.selected = []; route.anchor = nil; compared = []
+        if route.group != nil { route = WorkspaceRoute(page: .recommendations) }
+        if route.projectScope != nil { route = WorkspaceRoute(page: .projects) }
+    }
+
+    @ViewBuilder private var duplicateBrowser: some View {
+        Text("Choose two members of one group to compare. Repeated disk identities are counted once; APFS sharing is unknown.").font(.callout)
+        List {
+            ForEach(duplicates.indices, id: \.self) { i in
+                let members = duplicates[i]
+                Section("Identical content · " + bytes(members.first?.size ?? 0)) {
+                    ForEach(members) { file in
+                        HStack {
+                            Button(compared.contains(file.id) ? "Remove from comparison" : "Compare") {
+                                if compared.contains(file.id) { compared.remove(file.id) }
+                                else {
+                                    if compared.count == 2 || !compared.isSubset(of: members.map(\.id)) { compared = [] }
+                                    compared.insert(file.id)
+                                }
+                            }
+                            row(file)
+                        }
+                    }
+                    if compared.count == 2, compared.isSubset(of: members.map(\.id)) {
+                        HStack(alignment: .top) {
+                            ForEach(members.filter { compared.contains($0.id) }) { file in
+                                VStack(alignment: .leading) {
+                                    FileThumbnail(entry: file, root: root, side: 100)
+                                    Text(file.id).textSelection(.enabled)
+                                    Text(file.project ?? "No indexed project")
+                                    Text(file.modified?.formatted() ?? "Unknown modification date")
+                                    TimelineView(.periodic(from: .now, by: 15)) { Text(library.label(file, at: $0.date)) }
+                                    Button("Quick Look") { showPreview(file) }
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                }
+            }
+        }.buttonStyle(.borderless)
+    }
+
     func row(_ e: Entry) -> some View {
-        HStack { VStack(alignment:.leading) { Text(e.url.lastPathComponent).fontWeight(.medium); Text(e.url.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary); Text(e.advice).font(.caption); Text("Last accessed: "+(e.accessed?.formatted() ?? "Unknown")).font(.caption).foregroundStyle(.secondary) }; Spacer(); Text(bytes(e.size)).monospacedDigit() }
-        .overlay(alignment: .bottomTrailing) {
-            if page == .explorer {
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    Text(library.label(e, at: context.date)).font(.caption).foregroundStyle(.secondary)
+        HStack {
+            VStack(alignment: .leading) {
+                Text(e.url.lastPathComponent).fontWeight(.medium)
+                Text(e.url.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                Text(e.advice).font(.caption)
+                Text("Modified: " + (e.modified?.formatted() ?? "Unknown")).font(.caption).foregroundStyle(.secondary)
+                Text("Last accessed: " + (e.accessed?.formatted() ?? "Unknown")).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            VStack(alignment: .trailing) {
+                Text(bytes(e.size)).monospacedDigit()
+                if library.catalog != nil {
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        Text(library.label(e, at: context.date)).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
         }
         .contextMenu {
             Button("Save to Google Drive…") {
-                let urls = selected.contains(e.id) ? visible.filter { selected.contains($0.id) }.map(\.url) : [e.url]
-                upload = BackupSelection(urls: urls, scope: root)
+                upload = BackupSelection(urls: [e.url], scope: root)
             }
             Button("Back Up Containing Folder…") { upload = BackupSelection(urls: [e.url.deletingLastPathComponent()], scope: root) }
             if let transfer = library.associated(e), let version = library.item(transfer.version) {
@@ -178,21 +267,26 @@ struct Workspace: View {
                 }.disabled(library.job != nil)
             }
             Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([e.url]) }
-            Button("Quick Look") { preview = e.url }
+            Button("Quick Look") { showPreview(e) }
         }
     }
     func scanMac() {
         let disk = URL(fileURLWithPath:"/",isDirectory:true)
-        UserDefaults.standard.set(true,forKey:"wholeMac"); root = disk; snapshot = nil; reviewOnly = false; category = ""; scan(disk)
+        UserDefaults.standard.set(true,forKey:"wholeMac"); beginScope(disk)
     }
     func choose() {
         let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { let grant = try url.bookmarkData(options:[.withSecurityScope,.securityScopeAllowOnlyReadAccess],includingResourceValuesForKeys:nil,relativeTo:nil); UserDefaults.standard.set(grant,forKey:"folder"); UserDefaults.standard.set(false,forKey:"wholeMac"); reviewOnly = false; root = url; snapshot = nil; category = ""; scan(url) } catch { message = error.localizedDescription }
+        do { let grant = try url.bookmarkData(options:[.withSecurityScope,.securityScopeAllowOnlyReadAccess],includingResourceValuesForKeys:nil,relativeTo:nil); UserDefaults.standard.set(grant,forKey:"folder"); UserDefaults.standard.set(false,forKey:"wholeMac"); beginScope(url) } catch { message = error.localizedDescription }
+    }
+    private func beginScope(_ url: URL) {
+        invalidateHistory(); introduced = true
+        if root != url { snapshot = nil }
+        root = url; route = WorkspaceRoute(); scan(url)
     }
     func scan(_ url: URL) {
         guard worker == nil else { return }
-        selected.removeAll(); duplicates = []; message = "Scanning…"
+        route.selected = []; duplicates = []; compared = []; message = "Scanning…"
         let task = Task.detached(priority:.utility) {
             let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
             return try Scanner.scan(url) { count in Task { @MainActor in message = "Scanned \(count) files…" } }
@@ -200,7 +294,12 @@ struct Workspace: View {
         worker = task
         Task {
             defer { worker = nil }
-            do { let result = try await task.value; try await database().save(result,root:url); snapshot = result; message = "Scan complete." }
+            do {
+                let result = try await task.value
+                guard !task.isCancelled else { throw CancellationError() }
+                try await database().save(result,root:url)
+                invalidateHistory(); snapshot = result; message = "Scan complete."
+            }
             catch { message = task.isCancelled ? "Scan cancelled." : error.localizedDescription }
         }
     }

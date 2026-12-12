@@ -149,6 +149,61 @@ actor Drive: RecoverySource {
         try require(!id.isEmpty && id.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95 },"Invalid Drive file ID.")
         return URL(string:api+"/"+id)!
     }
+
+    func organizationMetadata(_ id: String) async throws -> (OrganizationMetadata, String?)? {
+        let url = try itemURL(id).appending(queryItems: [URLQueryItem(name: "fields", value: OrganizationMetadata.fields)])
+        let (data, response) = try await send(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData), allow: [403, 404])
+        guard response.statusCode == 200 else { return nil }
+        let file = try JSONDecoder().decode(OrganizationMetadata.self, from: data)
+        try require(file.id == id || id == "root", "Drive returned an unexpected item.")
+        return (file, response.value(forHTTPHeaderField: "ETag"))
+    }
+
+    // Read immediate names for collision and project checks, not as implicit move grants.
+    func organizationNames(_ folder: String) async throws -> Set<String> {
+        struct Page: Decodable {
+            struct Child: Decodable { let name: String }
+            let files: [Child]
+            let nextPageToken: String?
+            let incompleteSearch: Bool?
+        }
+        _ = try itemURL(folder)
+        var names = Set<String>(), next: String?, seen = Set<String>()
+        repeat {
+            try Task.checkCancellation()
+            var fields = [URLQueryItem(name: "q", value: "trashed=false and '\(folder)' in parents"),
+                          URLQueryItem(name: "fields", value: "nextPageToken,incompleteSearch,files(name)"),
+                          URLQueryItem(name: "pageSize", value: "1000")]
+            if let next { fields.append(URLQueryItem(name: "pageToken", value: next)) }
+            let request = URLRequest(url: URL(string: api)!.appending(queryItems: fields), cachePolicy: .reloadIgnoringLocalCacheData)
+            let (data, _) = try await send(request)
+            let page = try JSONDecoder().decode(Page.self, from: data)
+            try require(page.incompleteSearch != true, "Drive could not finish checking the authorized folder.")
+            names.formUnion(page.files.map(\.name)); next = page.nextPageToken
+            if let next { try require(seen.insert(next).inserted, "Drive returned a repeated page.") }
+        } while next != nil
+        return names
+    }
+
+    func changeOrganizationParent(_ item: OrganizationItem, from: String, to: String, account: String,
+                                  protected: Set<String>) async throws {
+        guard OrganizationPlan.writesEnabled, try await self.account().key == account else { throw OrganizationPlan.Problem.wrongAccount }
+        guard let (file, tag) = try await organizationMetadata(item.id), let tag, tag.count > 2,
+              tag.first == "\"", tag.last == "\"", !tag.dropFirst().dropLast().contains("\""),
+              file.parent == from, file.item(access: file.access(protected: protected)) == item,
+              item.access == .movable, DriveSelection.valid(from), DriveSelection.valid(to) else { throw OrganizationPlan.Problem.stale }
+        let url = try itemURL(item.id).appending(queryItems: [URLQueryItem(name: "addParents", value: to),
+            URLQueryItem(name: "removeParents", value: from), URLQueryItem(name: "fields", value: "id,parents")])
+        var request = URLRequest(url: url)
+        request.httpMethod = "PATCH"
+        request.setValue(tag, forHTTPHeaderField: "If-Match")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("{}".utf8)
+        try Task.checkCancellation()
+        let (_, response) = try await send(request, allow: [403, 404, 409, 412])
+        guard response.statusCode == 200 else { throw OrganizationPlan.Problem.stale }
+    }
+
     func metadata(_ id: String) async throws -> RemoteMetadata {
         let url = try itemURL(id).appending(queryItems:[URLQueryItem(name:"fields",value:"id,size,sha256Checksum,trashed")])
         let (data,response) = try await send(URLRequest(url:url, cachePolicy: .reloadIgnoringLocalCacheData), allow: [404])

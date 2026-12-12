@@ -47,6 +47,8 @@ struct RestoreReview: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(customName == nil ? "Save Locally" : "Save As").font(.title2.bold())
+            ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
             Text(item.name).lineLimit(2).truncationMode(.middle).font(.headline)
             Text("\(item.archived.formatted()) · \(bytes(item.bytes)) · \(item.fileCount) files").foregroundStyle(.secondary)
             if let destination {
@@ -80,6 +82,8 @@ struct RestoreReview: View {
             if checking { ProgressView("Checking destination and file contents…").controlSize(.small) }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
             if let plan { preview(plan) }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            }
             Divider()
             HStack {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -98,7 +102,8 @@ struct RestoreReview: View {
                     }.disabled(plan?.canDownload != true || checking || busy).keyboardShortcut(.defaultAction)
                 }
             }
-        }.padding(24).frame(width: 540).task(id: revision) { await review() }
+        }.padding(24).frame(minWidth: 510, idealWidth: 565, minHeight: 365, idealHeight: 510)
+        .task(id: revision) { await review() }
     }
 
     @ViewBuilder private func preview(_ plan: RestorePlan) -> some View {

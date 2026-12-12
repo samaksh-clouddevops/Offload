@@ -24,6 +24,22 @@ With GitHub Actions enabled, pushes and pull requests run **macOS build and test
 
 Successful pushes and manual runs provide `Offload-macOS.zip` under **Artifacts** for seven days. Extract it on an Apple silicon Mac running macOS 15 or later. This development build is ad-hoc signed, not notarized, and contains no bundled Google client configuration.
 
+For local update testing, set `OFFLOAD_SIGNING_IDENTITY` to the public name of an installed macOS signing identity when running `Scripts/package.sh`. Use the same signing identity and bundle identifier for both builds. The script verifies the signature, but does not notarize. If Keychain access fails, open **Backups**, follow the error guidance and choose **Retry Account Access**. Do not delete the saved login to diagnose a locked keychain.
+
+## Guided review
+
+Choose a folder, then open **Overview → See All** or **Workspace → Recommendations**. Offload groups non-project media unchanged for over 90 days at scan time by folder and keeps indexed music project members together. It uses available backup checks and pins. Files with matching current verification are omitted from older media suggestions. Missing or stale information does not prove that no backup exists. Folder association does not prove which session is final or whether all dependencies are present.
+
+**Review Files** opens the indexed group in Storage Explorer with nothing selected. Filter and select files before using **Save to Google Drive…**. **Show All Files** clears the group filter. Use **Review Preferences** to dismiss a suggestion until its evidence changes, set a seven-day reminder or exclude the folder. Include hidden suggestions in Recommendations to reset a preference.
+
+Reviewing a suggestion never starts an upload, moves files or frees local space. Confirming a guided backup queues only the reviewed files. If pins or verification evidence change while a file waits, check **Transfers** and review the suggestion again. A whole-folder backup is a separate review and can include hidden files.
+
+The inbox also groups documents and archives of at least 100 MiB unchanged for over 90 days. A later project session date does not prove that it replaces an earlier one. Marking a project complete records your assessment only for the current evidence.
+
+Use **Set destination for all…** or the individual destination menus in backup review. These are managed folders under **Offload**, not arbitrary Drive locations. Changing a destination can require a new upload. Existing versions stay where they are. Scheduled backups remember the selected destination.
+
+**Google Drive → Backups → Organization Preview…** separates protected backups, selected items and local plan history. Paste authorized Drive links, IDs or a Google Picker result. Include the current and destination folders and their parents below My Drive. Access is partial: a link cannot grant permission, and unseen conflicts can exist. Suggestions match file extensions to folder names. The default build cannot move Drive items. See [Drive organization boundaries](plan/DRIVE_ORGANIZATION.md) for Picker setup and release gates.
+
 ## Smart Storage
 
 - **Folders** ranks the immediate children of the selected folder using the last snapshot. Expand a bar and select **Open breakdown** to go deeper. **Files here** counts only files directly in that folder.
@@ -37,7 +53,7 @@ The app storage scan is cancellable and does not change the indexed snapshot. Re
 
 The app reads originals and writes its own catalog and preferences. It has no file removal action. Category totals use logical bytes. Hard-linked paths can increase totals, and APFS clones can share disk extents. Matching digests identify identical content at comparison time. A match does not establish that either path is disposable. Project membership uses folder ancestry and cannot establish dependency completeness. Keep independent backups of irreplaceable recordings and personal media.
 
-The current index loads a root snapshot in memory. Incremental indexing, full-fidelity macOS metadata preservation, complete multi-folder onboarding and production-scale validation remain pending. The Cloud Archive section connects directly to Google Drive. See [Architecture.md](Architecture.md) for the Google Cloud setup and design background.
+The current index loads a root snapshot in memory. Incremental indexing, full-fidelity macOS metadata preservation, complete multi-folder onboarding and production-scale validation remain pending. The Backups section connects directly to Google Drive. See [Architecture.md](Architecture.md) for the Google Cloud setup and design background.
 
 ## Tests
 
@@ -47,9 +63,9 @@ Run `swift test` for temporary-folder coverage of recursive enumeration, project
 
 See the [Google Drive sync and Save Locally roadmap](GoogleDriveSync.md) for the proposed user flow, implementation phases and acceptance tests. The instructions below describe the current app.
 
-Enable Google Drive API v3 in your Google Cloud project, configure the OAuth consent screen and add your account as a test user if the project is in testing. Create a Desktop app OAuth client and download its JSON. In Cloud Archive choose Sign in with Google. For an unconfigured build, enter the Desktop client ID and client secret once in the setup sheet. Continue to Google and approve access in your browser. To supply the desktop client at packaging time, set OFFLOAD_GOOGLE_CLIENT_JSON to its local JSON path when running Scripts/package.sh. Offload requests drive.file, uses PKCE and a loopback callback, and saves the offline grant and resumable session URLs in Keychain. Disconnect removes the local grant. To revoke Google's grant, use your Google account permissions.
+Enable Google Drive API v3 in your Google Cloud project, configure the OAuth consent screen and add your account as a test user if the project is in testing. Create a Desktop app OAuth client and download its JSON. In Backups choose Sign in with Google. For an unconfigured build, enter the Desktop client ID and client secret once in the setup sheet. Continue to Google and approve access in your browser. To supply the desktop client at packaging time, set OFFLOAD_GOOGLE_CLIENT_JSON to its local JSON path when running Scripts/package.sh. Offload requests drive.file, uses PKCE and a loopback callback, and saves the offline grant and resumable session URLs in Keychain. Disconnect removes the local grant. To revoke Google's grant, use your Google account permissions.
 
-Choose **Save to Google Drive…** in Cloud Archive, or select files in Storage Explorer and use the toolbar or context menu. Review the signed-in account, item list, skipped sources, logical bytes and available Drive storage when reported. A selected folder covers its nested selections, hidden regular files and empty directories. Links and cloud-managed items block that entire source. The scanner’s usual exclusions do **not** filter an explicitly selected backup folder.
+Choose **Save to Google Drive…** in Backups, or select files in Storage Explorer and use the toolbar or context menu. Review the signed-in account, item list, skipped sources, logical bytes and available Drive storage when reported. A selected folder covers its nested selections, hidden regular files and empty directories. Links and cloud-managed items block that entire source. The scanner’s usual exclusions do **not** filter an explicitly selected backup folder.
 
 The app checks SHA-256 and remote size and re-reads the source inventory before publishing a manifest. A matching known version can skip a new upload only after verifying its Drive manifest and all members. A changed source requires a new review; a changed folder is backed up as a complete independent version, not a block-level delta. New manifests under `Offload/_Recovery_Manifests_` carry relative member names and a version group ID, not your absolute local path. Older manifests may contain original paths. Local catalog and transfer records live under Application Support/Offload/Recovery.
 
@@ -63,7 +79,7 @@ Offload refreshes the catalog after sign-in and at launch with a saved login. Us
 - If history is unreadable, **Save Locally** remains available without transfer tracking. Automatic work stops and Smart Storage hides backup estimates. Try **Retry Reading** first. **Recover History…** preserves the unreadable journal in the account’s Recovery folder before starting fresh. Old pins, schedules, transfer records and source associations are not imported into the new journal.
 - **Compact History…** removes cancelled transfers, completed exports and redundant completed records. It keeps pending repairs and version associations. It does not remove local files or Drive backups.
 
-**Cloud Archive → Automatically Back Up…** is off by default. Enroll one folder at a time and choose 15 minutes, hourly or daily. Offload must be running. Due checks run on startup and during use. Two inventories five seconds apart must agree before changed content queues. Unchanged scheduled folders are skipped locally, not reverified remotely; use **Check Contents** to audit Drive. Staging, app data and overlaps with locally recorded exports or restores block a run rather than silently omitting files. Keep output folders separate. Pause or stop in Transfers. A failed scheduled transfer requires retry or cancellation before the next scheduled upload. Missing sources do not remove historical versions.
+**Backups → Automatically Back Up…** is off by default. Enroll one folder at a time and choose 15 minutes, hourly or daily. Offload must be running. Due checks run on startup and during use. Two inventories five seconds apart must agree before changed content queues. Unchanged scheduled folders are skipped locally, not reverified remotely; use **Check Contents** to audit Drive. Staging, app data and overlaps with locally recorded exports or restores block a run rather than silently omitting files. Keep output folders separate. Pause or stop in Transfers. A failed scheduled transfer requires retry or cancellation before the next scheduled upload. Missing sources do not remove historical versions.
 
 In **Transfers → Review Exclusions…**, check which saved copies or exports overlap a scheduled folder. Exclusions apply across accounts on this Mac. Move the output outside the scheduled folder before using **Forget Missing Path**. Offload will not forget an existing file or a path it cannot check. Cancelled downloads release their temporary reservations.
 

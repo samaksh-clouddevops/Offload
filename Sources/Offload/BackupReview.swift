@@ -1,11 +1,72 @@
 import SwiftUI
 import OffloadCore
 
+struct GuidedSelection: Sendable {
+    let group: StorageRecommendation
+    let snapshot: Snapshot
+    let entries: [Entry]
+    let account: String?
+    let pins: Set<UUID>
+    let checks: [UUID: Date]
+    let reliable: Bool
+
+    @MainActor init(group: StorageRecommendation, snapshot: Snapshot, entries: [Entry], library: CloudLibrary) {
+        self.group = group; self.snapshot = snapshot; self.entries = entries
+        account = library.catalog?.accountKey; pins = library.pins
+        checks = library.checks.mapValues(\.checked)
+        reliable = library.catalog != nil && !library.stale && library.historyWarning == nil
+    }
+
+    struct Changed: LocalizedError {
+        var errorDescription: String? { "The indexed files, account or review evidence changed. Cancel, rescan if needed and review the suggestion again." }
+    }
+
+    @MainActor func approve(_ batch: BackupBatch, scope: URL?, locations: [String: BackupLocation],
+                            library: CloudLibrary) async throws -> [String: GuidedApproval] {
+        guard let scope, batch.account == account, batch.skipped.isEmpty,
+              batch.items.count == entries.count, Set(batch.items.map(\.id)) == Set(entries.map(\.id)),
+              batch.items.allSatisfy({ !$0.folder }) else { throw Changed() }
+        let evidence = library.checks
+        let inspection = Task.detached(priority: .userInitiated) {
+            let access = scope.startAccessingSecurityScopedResource()
+            defer { if access { scope.stopAccessingSecurityScopedResource() } }
+            for entry in entries {
+                try Task.checkCancellation()
+                // Enumerated URLs may still carry resource values cached during the scan.
+                let current = URL(fileURLWithPath: entry.id, isDirectory: false)
+                guard entry.availableLocally,
+                      let values = try? current.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                      let size = values.fileSize, Int64(size) == entry.size, values.contentModificationDate == entry.modified else { throw Changed() }
+            }
+            let report = try GuidedStorage(snapshot: snapshot, checks: evidence, pins: pins, historyAvailable: reliable, now: Date())
+            guard report.groups.contains(group) else { throw Changed() }
+            return report.refreshAt
+        }
+        let expiry = try await withTaskCancellationHandler { try await inspection.value } onCancel: { inspection.cancel() }
+        try Task.checkCancellation()
+        let now = Date(), plan = UUID()
+        guard library.job == nil, library.catalog?.accountKey == account, library.historyWarning == nil,
+              reliable == !library.stale, library.pins == pins, library.checks.mapValues(\.checked) == checks,
+              expiry.map({ $0 > now }) ?? true else { throw Changed() }
+        let pinDigest = library.pinDigest
+        var approvals = [String: GuidedApproval]()
+        for entry in entries {
+            guard let approval = GuidedApproval(plan: plan, scope: scope.path, scan: snapshot.date, approved: now,
+                                                group: group, path: entry.id, pinDigest: pinDigest,
+                                                location: locations[entry.id] ?? .standard) else { throw Changed() }
+            approvals[entry.id] = approval
+        }
+        return approvals
+    }
+}
+
 struct BackupSelection: Identifiable {
     let id = UUID()
     let urls: [URL]
     var scope: URL? = nil
     var automatic = false
+    var guided: GuidedSelection?
+    var location: BackupLocation = .standard
 
     @MainActor static func choose(automatic: Bool = false) -> Self? {
         let panel = NSOpenPanel()
@@ -24,11 +85,20 @@ struct BackupReview: View {
     @State private var minutes = 60
     @State private var progress: InspectionProgress?
     @State private var elapsed: TimeInterval?
+    @State private var confirming = false
+    @State private var locations = [String: BackupLocation]()
+    @State private var cancelled = false
     private let library = CloudLibrary.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(selection.automatic ? "Automatically Back Up" : "Save to Google Drive").font(.title2.bold())
+            if let guided = selection.guided {
+                Text(guided.group.explanation).foregroundStyle(.secondary)
+                Text("\(guided.entries.count) selected · Offload managed backups · Keep local originals")
+            }
+            ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
             if let batch {
                 Text("\(batch.label) · \(batch.items.count) items · \(bytes(batch.bytes))").font(.headline)
                 Text("Google storage available: \(batch.available.map(bytes) ?? "Unknown")")
@@ -36,15 +106,26 @@ struct BackupReview: View {
                 if let available = batch.available, available < batch.bytes {
                     Text("The selection exceeds available storage. New versions may fail. Verified unchanged items need no new upload.").foregroundStyle(.orange)
                 }
+                Menu("Set destination for all…") {
+                    ForEach(BackupLocation.allCases, id: \.self) { location in
+                        Button(location.rawValue) { for item in batch.items { locations[item.id] = location } }
+                    }
+                }.disabled(confirming)
+                Text("New versions go into managed folders under the chosen destination. Changing it may require another upload. Existing backups stay in place.").font(.caption)
                 List {
                     ForEach(batch.items) { item in
                         VStack(alignment: .leading) {
                             Text(item.id).lineLimit(2).truncationMode(.middle)
                             Text("\(item.files) files · \(bytes(item.bytes))").font(.caption)
+                            Picker("Destination", selection: Binding(get: { locations[item.id] ?? .standard },
+                                set: { locations[item.id] = $0 })) {
+                                ForEach(BackupLocation.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                            }.disabled(confirming)
                         }
                     }
                     ForEach(batch.skipped, id: \.self) { Text("Skipped: " + $0).foregroundStyle(.orange) }
-                }.frame(height: 155)
+                }.frame(minHeight: 155, idealHeight: 200)
+                Text("\(selection.urls.count) selected roots · \(batch.items.reduce(0) { $0 + $1.files }) files · \(batch.skipped.count) skipped. Originals stay on this Mac.")
                 if selection.automatic {
                     Picker("Check while Offload is running", selection: $minutes) {
                         Text("Every 15 minutes").tag(15); Text("Hourly").tag(60); Text("Daily").tag(1440)
@@ -62,18 +143,33 @@ struct BackupReview: View {
             Text("Folders include hidden files and empty folders. Nested selections count once. Links and cloud-managed items block the containing selection. Extended attributes, permissions, external samples, plugins and licenses require separate backup.")
                 .foregroundStyle(.secondary).font(.callout)
             if !issue.isEmpty { Text(issue).foregroundStyle(.orange) }
-            HStack {
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Spacer()
-                Button(selection.automatic ? "Enable Automatic Backup" : "Save to Google Drive") {
-                    guard let batch else { return }
-                    do { try library.enqueue(batch, minutes: selection.automatic ? minutes : nil); dismiss() }
-                    catch { issue = error.localizedDescription }
-                }.disabled(batch?.items.isEmpty != false || batch?.account != library.catalog?.accountKey || library.job != nil)
+            }.frame(maxWidth: .infinity, alignment: .leading)
             }
-        }.padding(24).frame(width: 550)
+            Divider()
+            HStack {
+                Button("Cancel") { cancelled = true; dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                if confirming { ProgressView("Rechecking selection…").controlSize(.small) }
+                Button(selection.automatic ? "Enable Automatic Backup" : "Save to Google Drive") {
+                    confirming = true
+                }.disabled(confirming || batch?.items.isEmpty != false || batch?.account != library.catalog?.accountKey || library.job != nil)
+            }
+        }.padding(24).frame(minWidth: 510, idealWidth: 570, minHeight: 360, idealHeight: 525)
+        .task(id: confirming) {
+            guard confirming, let batch else { return }
+            defer { confirming = false }
+            do {
+                let reviewed = locations
+                let approvals = try await selection.guided?.approve(batch, scope: selection.scope, locations: reviewed, library: library)
+                try Task.checkCancellation()
+                guard !cancelled, library.job == nil else { return }
+                guard reviewed == locations else { throw GuidedSelection.Changed() }
+                try library.enqueue(batch, minutes: selection.automatic ? minutes : nil, approvals: approvals, locations: reviewed)
+                dismiss()
+            } catch { if !Task.isCancelled { issue = error.localizedDescription } }
+        }
         .task {
-            guard library.catalog != nil else { issue = "Connect Google Drive in Cloud Archive first."; return }
+            guard library.catalog != nil else { issue = "Connect Google Drive in Backups first."; return }
             if let warning = library.historyWarning { issue = warning; return }
             let start = ProcessInfo.processInfo.systemUptime
             do {
@@ -82,6 +178,10 @@ struct BackupReview: View {
                 }
                 try Task.checkCancellation()
                 elapsed = ProcessInfo.processInfo.systemUptime - start
+                var suggested = [String: BackupLocation]()
+                for item in result.items { suggested[item.id] = selection.location }
+                for entry in selection.guided?.entries ?? [] { suggested[entry.id] = .suggested(for: entry) }
+                locations = suggested
                 batch = result
             }
             catch is CancellationError { return }

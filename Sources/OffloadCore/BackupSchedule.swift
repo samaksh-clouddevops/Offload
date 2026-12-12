@@ -80,13 +80,16 @@ public struct BackupSchedule: Codable, Identifiable, Sendable {
     public let id: UUID
     public let grant: BackupGrant
     public let minutes: Int
+    private let managedLocation: BackupLocation?
+    public var location: BackupLocation { managedLocation ?? .standard }
     public var paused = false
     public var next: Date
     public var note = "Waiting for first check"
 
-    public init(_ input: BackupInput, minutes: Int, now: Date = Date()) throws {
+    public init(_ input: BackupInput, minutes: Int, now: Date = Date(), location: BackupLocation = .standard) throws {
         try require(input.folder && [15, 60, 1440].contains(minutes), "Choose a folder and a supported interval.")
         id = UUID(); grant = input.grant; self.minutes = minutes; next = now
+        managedLocation = location
     }
 
     public func due(at now: Date, jobs: [Transfer]) -> Bool {

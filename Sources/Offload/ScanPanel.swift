@@ -4,6 +4,8 @@ import AppKit
 struct ScanPanel: View {
     let scanning: Bool
     let progress: String
+    let choose: () -> Void
+    @Binding var introduced: Bool
     let action: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private static let diskImage = NSWorkspace.shared.icon(forFile:"/")
@@ -26,11 +28,19 @@ struct ScanPanel: View {
             }.accessibilityHidden(true)
             Text(scanning ? "Scanning your storage" : "Discover what’s on this Mac")
                 .font(.system(size:30,weight:.semibold,design:.rounded))
-            Text(scanning ? progress : "Review files, media and music projects on your startup disk.")
+            Text(scanning ? progress : "Start with one folder or review the startup disk. Google Drive is optional.")
                 .monospacedDigit().foregroundStyle(.secondary)
+            if !scanning {
+                Text("Offload indexes names, dates and sizes locally. Scans skip hidden files, system and library folders, links and cloud-managed content. Scanning does not upload or remove files.")
+                    .font(.callout).multilineTextAlignment(.center).frame(maxWidth: 460)
+                Button("Choose Folder…", systemImage: "folder.badge.plus", action: choose)
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+            }
             Button(action:action) {
                 Label(scanning ? "Cancel scan" : "Scan This Mac",systemImage:scanning ? "stop.fill" : "magnifyingglass")
-            }.controlSize(.large).buttonStyle(.borderedProminent).tint(scanning ? .secondary : .teal)
+            }.controlSize(.large)
+            if !scanning && !introduced { Button("Skip for Now") { introduced = true } }
+            else if !scanning { Text("Choose a location when ready, or visit Backups in the sidebar.").font(.caption) }
         }.frame(maxWidth:.infinity,maxHeight:.infinity)
         .background(.teal.opacity(0.035),in:RoundedRectangle(cornerRadius:20))
         .overlay { RoundedRectangle(cornerRadius:20).strokeBorder(.quaternary) }

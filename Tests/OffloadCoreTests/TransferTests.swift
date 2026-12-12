@@ -40,7 +40,7 @@ import Testing
     book.jobs.append(Transfer(try manifest.summary(for: account), plan: plan))
     book.jobs[1].state = .saving
     book.pins.insert(version)
-    var rule = try BackupSchedule(input, minutes: 15)
+    var rule = try BackupSchedule(input, minutes: 15, location: .music)
     rule.paused = true; book.schedules.append(rule)
     try catalog.persist(book)
     var resumed = try catalog.loadTransfers()
@@ -48,6 +48,7 @@ import Testing
     #expect(resumed.jobs[0].bytes == 2 && resumed.jobs[0].id == book.jobs[0].id)
     #expect(try resumed.jobs[1].retryDestination()?.savedName == "mix")
     #expect(resumed.pins.contains(version))
+    #expect(resumed.schedules[0].location == .music)
     #expect(!resumed.schedules[0].due(at: .distantFuture, jobs: []))
     resumed.jobs[0].state = .queued; resumed.pins.remove(version)
     try catalog.persist(resumed)
@@ -55,6 +56,54 @@ import Testing
     #expect(try other.loadTransfers().jobs.isEmpty)
     #expect(throws: ArchiveFailure.self) { try other.persist(resumed) }
     #expect(try Data(contentsOf: source.appendingPathComponent("track")) == Data([1, 2, 3]))
+}
+
+@Test func guidedApprovalStaysWithItsSourceAfterJournalReload() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: root) }
+    let account = try DriveAccount(permissionID: "guided", label: nil)
+    let catalog = try RecoveryCatalog(root: root, account: account).snapshot()
+    let plan = UUID()
+    var book = TransferBook(account: account.key)
+    let urls = ["first.flp", "second.flp", "manual.flp"].map { root.appendingPathComponent($0) }
+    for url in urls {
+        try Data([1, 2, 3]).write(to: url)
+    }
+    let snapshot = try OffloadCore.Scanner.scan(root)
+    let report = try GuidedStorage(snapshot: snapshot, checks: [:], pins: [], historyAvailable: true, now: snapshot.date)
+    let group = try #require(report.groups.first { $0.members.contains(urls[0].path) })
+    for (index, url) in urls.enumerated() {
+        let input = try BackupInput(grant: BackupGrant(url), members: ArchiveEngine.localInventory(url))
+        let approval = GuidedApproval(plan: plan, scope: root.path, scan: snapshot.date, approved: Date(),
+                                      group: group, path: url.path, pinDigest: Data([1]), location: .music)
+        book.enqueue(input, approval: index < 2 ? approval : nil)
+    }
+    try catalog.persist(book)
+    let jobs = try catalog.loadTransfers().jobs
+    try #require(jobs.count == 3)
+    for job in jobs.prefix(2) {
+        let receipt = try #require(job.approval)
+        #expect(job.location == .music)
+        #expect(receipt.plan == plan && receipt.source == job.input?.id)
+        #expect(receipt.evidence == group.evidence[job.target])
+    }
+    #expect(jobs[2].approval == nil)
+    #expect(jobs[2].location == .standard)
+    let input = try #require(jobs[0].input)
+    book.finish(jobs[0].id, state: .complete, detail: "Verified", version: jobs[0].version)
+    #expect(book.latest(input.grant, in: .music)?.version == jobs[0].version)
+    #expect(book.latest(input.grant, in: .standard) == nil)
+    let encoded = try PropertyListEncoder().encode(jobs[0])
+    var legacy = try #require(try PropertyListSerialization.propertyList(from: encoded, format: nil) as? [String: Any])
+    var receipt = try #require(legacy["approval"] as? [String: Any])
+    receipt.removeValue(forKey: "managedLocation")
+    legacy["approval"] = receipt
+    let data = try PropertyListSerialization.data(fromPropertyList: legacy, format: .binary, options: 0)
+    let restored = try PropertyListDecoder().decode(Transfer.self, from: data)
+    #expect(restored.approval?.location == .standard)
+    #expect(restored.approval?.plan == plan)
 }
 
 @Test func journalRecoveryPreservesDamageAndNeverResetsReadableHistory() throws {

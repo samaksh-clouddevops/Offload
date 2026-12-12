@@ -1,5 +1,6 @@
 import SwiftUI
 import OffloadCore
+import CryptoKit
 
 // One owner across windows, independent of the currently visible sidebar page.
 @MainActor @Observable final class CloudLibrary {
@@ -7,6 +8,7 @@ import OffloadCore
     let cloud = CloudWorkspace.shared
     private var opened = false
     private(set) var signedIn = false
+    private(set) var accountUnavailable = false
     private(set) var catalog: BackupCatalog?
     private(set) var job: Task<Void, Never>?
     private(set) var progress: RestoreProgress?
@@ -32,6 +34,11 @@ import OffloadCore
     var transfers: [Transfer] { book?.jobs ?? [] }
     var rules: [BackupSchedule] { book?.schedules ?? [] }
     var pins: Set<UUID> { book?.pins ?? [] }
+    // One fixed-size value per guided job, independent of how many versions are pinned.
+    var pinDigest: Data {
+        let ids = pins.map(\.uuidString).sorted().joined(separator: ",")
+        return Data(SHA256.hash(data: Data(ids.utf8)))
+    }
 
     func open() {
         guard !opened else { return }
@@ -43,6 +50,10 @@ import OffloadCore
                 self.tick()
             }
         }
+        retryAccount()
+    }
+
+    func retryAccount() {
         run("Reading saved backups…") {
             try await self.reload()
             guard self.signedIn else { return }
@@ -62,6 +73,7 @@ import OffloadCore
             catch { unreadableHistory = true }
         }
         catalog = next
+        accountUnavailable = false
     }
 
     func recoverHistory(reset: Bool) {
@@ -132,22 +144,39 @@ import OffloadCore
             }
             self.inspectionID = nil
             do { try await reload() }
-            catch { catalog = nil; book = nil; checks = [:]; saved = nil; retry = nil; stale = true; status = error.localizedDescription }
+            catch {
+                accountUnavailable = true; signedIn = false
+                catalog = nil; book = nil; checks = [:]; saved = nil; retry = nil; stale = true; status = error.localizedDescription
+            }
             job = nil
             pump()
         }
     }
 
-    func enqueue(_ batch: BackupBatch, minutes: Int?) throws {
+    func enqueue(_ batch: BackupBatch, minutes: Int?, approvals: [String: GuidedApproval]? = nil,
+                 locations: [String: BackupLocation]) throws {
         guard batch.account == catalog?.accountKey else { throw ArchiveFailureUI.noAccount }
+        guard batch.items.allSatisfy({ locations[$0.id] != nil }) else { throw GuidedSelection.Changed() }
+        if let approvals {
+            guard minutes == nil, batch.skipped.isEmpty, approvals.count == batch.items.count,
+                  let plan = approvals.values.first?.plan,
+                  batch.items.allSatisfy({ !$0.folder && approvals[$0.id]?.plan == plan && approvals[$0.id]?.source == $0.id
+                      && approvals[$0.id]?.location == locations[$0.id] })
+            else { throw GuidedSelection.Changed() }
+        }
         try change { book in
             for item in batch.items {
+                guard let location = locations[item.id] else { throw GuidedSelection.Changed() }
                 if let minutes {
                     guard !book.schedules.contains(where: { $0.grant.identity == item.grant.identity }) else {
                         throw ArchiveFailureUI.enrolled
                     }
-                    book.schedules.append(try BackupSchedule(item, minutes: minutes))
-                } else { book.enqueue(item) }
+                    book.schedules.append(try BackupSchedule(item, minutes: minutes, location: location))
+                } else {
+                    let previous = book.jobs.count
+                    book.enqueue(item, approval: approvals?[item.id], location: location)
+                    if book.jobs.count == previous { throw ArchiveFailureUI.duplicateUpload }
+                }
             }
         }
         tick()
@@ -216,7 +245,8 @@ import OffloadCore
             let version: UUID
             do { version = try await self.perform(entry) }
             catch {
-                let state: TransferState = Task.isCancelled ? (self.stopping ?? .cancelled) : (entry.upload ? .failed : .waiting)
+                let needsReview = !entry.upload || error is GuidedSelection.Changed
+                let state: TransferState = Task.isCancelled ? (self.stopping ?? .cancelled) : (needsReview ? .waiting : .failed)
                 if !entry.upload, let plan = self.plans[entry.id], let item = self.item(entry.version) {
                     self.retry = SaveReviewRequest(item, retrying: plan)
                 }
@@ -233,7 +263,12 @@ import OffloadCore
 
     private func perform(_ entry: Transfer) async throws -> UUID {
         if let input = entry.input {
-            let previous = book?.latest(input.grant)?.version
+            if let approval = entry.approval {
+                guard catalog?.accountKey == entry.account, entry.schedule == nil, !input.folder,
+                      approval.isCurrent(path: input.id, pinDigest: pinDigest, checks: checks, at: Date())
+                else { throw GuidedSelection.Changed() }
+            }
+            let previous = book?.latest(input.grant, in: entry.location)?.version
             return try await cloud.archive(entry, previous: previous) { update in
                 Task { @MainActor in self.record(entry.id, update) }
             }
@@ -265,6 +300,9 @@ import OffloadCore
         book?.finish(entry.id, state: state, detail: detail, version: version,
                      needsRepair: !entry.upload && saved?.needsRepair == true)
         persistOutcome()
+        if state == .failed || state == .waiting || unsavedHistory || (!entry.upload && saved?.needsRepair == true) {
+            TransferAlerts.notify()
+        }
     }
 
     func item(_ version: UUID) -> BackupSummary? { catalog?.versions.first { $0.id == version } }
@@ -361,7 +399,7 @@ import OffloadCore
         if let rule = rules.first(where: { $0.due(at: Date(), jobs: transfers) }) {
             run("Checking scheduled folder…") {
                 do {
-                    let last = book.latest(rule.grant)?.input
+                    let last = book.latest(rule.grant, in: rule.location)?.input
                     let input = try await self.cloud.scheduledInput(rule, account: book.account, previous: last,
                                                                    inspection: self.inspection("Checking scheduled folder"))
                     self.inspectionID = nil
@@ -370,7 +408,7 @@ import OffloadCore
                     try self.change { next in
                         guard let i = next.schedules.firstIndex(where: { $0.id == rule.id && !$0.paused }) else { return }
                         next.schedules[i].checked(at: Date(), note: input == nil ? "No changes" : "Changes queued")
-                        if let input { next.enqueue(input, schedule: rule.id) }
+                        if let input { next.enqueue(input, schedule: rule.id, location: rule.location) }
                     }
                 } catch {
                     try self.change { next in
@@ -448,13 +486,14 @@ import OffloadCore
 }
 
 private enum ArchiveFailureUI: LocalizedError {
-    case noAccount, enrolled, review
+    case noAccount, enrolled, review, duplicateUpload
     case history(String)
     var errorDescription: String? {
         switch self {
         case .noAccount: "Connect the correct Google account and refresh the catalog."
         case .enrolled: "This folder already has a schedule. Manage it in Transfers."
         case .review: "Review the download destination again."
+        case .duplicateUpload: "A selected file is already queued or uploading. Nothing was added. Review the remaining files."
         case .history(let message): message
         }
     }

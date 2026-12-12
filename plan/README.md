@@ -9,6 +9,16 @@ These documents are the implementation handoff for the Offload repository. They 
 - [Verification plan](TEST_PLAN.md) defines automated tests, live Drive checks and release gates.
 - [Guided storage decisions](GUIDED_STORAGE_PLAN.md) defines the user journey for Drive archive candidates, Drive organization previews and local project-version review.
 
+## UI 2.0 — native macOS redesign
+
+Start with the [combined roadmap](MASTER_ROADMAP.md) and [implementation tracker](IMPLEMENTATION_TRACKER.md). The [recommendation rules](RECOMMENDATION_ENGINE.md) and [Drive organization boundaries](DRIVE_ORGANIZATION.md) connect guided decisions to the screens below. Local implementations are not shipped features; existing safety and release gates still apply.
+
+1. [Delivery plan](UIUX.md) — UI-1 through UI-13, dependencies, implementation boundaries and the first three reviewable changes.
+2. [Screen and interaction specifications](UI_SCREENS.md) — navigation, inspector, storage figures, backup decisions, recovery states and native Mac commands.
+3. [Acceptance and release checks](UI_ACCEPTANCE.md) — reproducible fixtures, checks for each work package, accessibility, performance and packaged-app verification.
+
+Start with the local journey: choose a folder, review a suggestion or category, inspect its files and return without losing context. Account-dependent work still requires the packaged-app continuity checks below.
+
 ## Repository baseline
 
 The repository now also contains account-scoped Drive recovery, a recovery catalog, transfer queue and history, backup review, scheduled automatic backup, restore destination review, storage analysis and verified Save Locally workflows. These provide additional user-visible backup and restore management beyond the original Phase 2 implementation. Local removal remains disabled.

@@ -7,18 +7,14 @@ public struct BackupStorageReview: Sendable {
     public private(set) var count = 0
 
     public init(snapshot: Snapshot, checks: [UUID: BackupCheck], pins: Set<UUID>, now: Date = Date()) throws {
-        var newest = [String: BackupCheck]()
+        let index = try BackupCheckIndex(checks: checks, now: now)
         var covered = Set<String>()
         var protected = Set<String>()
         let unresolved = pins.contains { checks[$0]?.path == nil }
         let pinnedRoots = pins.compactMap { checks[$0]?.path }
         for check in checks.values {
             try Task.checkCancellation()
-            guard let root = check.path else { continue }
-            if let old = newest[root] {
-                if check.supersedes(old, at: now) { newest[root] = check }
-            } else { newest[root] = check }
-            guard check.status(at: now) == .backed else { continue }
+            guard check.path != nil, check.status(at: now) == .backed else { continue }
             for (path, file) in check.files {
                 covered.insert(path)
                 if pins.contains(check.version) { protected.insert(file.identity) }
@@ -28,14 +24,7 @@ public struct BackupStorageReview: Sendable {
         for entry in snapshot.entries {
             try Task.checkCancellation()
             guard covered.contains(entry.id), seen.insert(entry.id).inserted else { continue }
-            var path = entry.id, latest: BackupCheck?
-            while !path.isEmpty && path != "/" {
-                if let candidate = newest[path], latest.map({ candidate.supersedes($0, at: now) }) ?? true {
-                    latest = candidate
-                }
-                path = (path as NSString).deletingLastPathComponent
-            }
-            guard let latest, latest.status(at: now) == .backed,
+            guard let latest = index.latest(for: entry), latest.status(at: now) == .backed,
                   let file = latest.files[entry.id], file.matches(entry) else { continue }
             logical = try BackupBatch.sum([logical, file.bytes]); count += 1
             if let project = entry.project { projects.insert(project); continue }

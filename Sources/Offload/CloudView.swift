@@ -4,6 +4,9 @@ import OffloadCore
 struct CloudView: View {
     @State private var upload: BackupSelection?
     @State private var history: UUID?
+    @State private var selected: UUID?
+    @State private var inventory = false
+    @AppStorage("showOlderVersions") private var showOlder = false
     @State private var setup = false
     @State private var review: SaveReviewRequest?
     @State private var clientID = ""
@@ -11,9 +14,20 @@ struct CloudView: View {
     private let library = CloudLibrary.shared
     private let cloud = CloudWorkspace.shared
 
+    private var versions: [BackupSummary] {
+        let all = library.catalog?.versions ?? []
+        if let history { return all.filter { ($0.series ?? $0.id) == history } }
+        if showOlder { return all }
+        var seen = Set<UUID>()
+        return all.filter { item in
+            guard let series = item.series else { return true }
+            return seen.insert(series).inserted
+        }
+    }
+
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
-            Text("Back up file contents to Google Drive. Save Locally checks the destination first and never replaces an existing item.").foregroundStyle(.secondary)
+            Text("Only Offload-managed backups are shown, not your entire Google Drive. Backups keep local originals. Save Locally never replaces an existing item.").foregroundStyle(.secondary)
             Text("Folders include hidden files. Plugins, external dependencies, extended attributes and permissions require a separate backup.").font(.callout)
             if let catalog = library.catalog {
                 Label(catalog.accountLabel, systemImage: "person.crop.circle").font(.headline)
@@ -28,12 +42,16 @@ struct CloudView: View {
                     Text("Skipped \(catalog.unreadable) unreadable local records.").foregroundStyle(.orange)
                 }
             }
-            HStack {
+            ScrollView(.horizontal) { HStack {
                 if library.signedIn {
                     Button("Save to Google Drive…") { upload = BackupSelection.choose() }.disabled(library.historyWarning != nil)
                     Button("Automatically Back Up…") { upload = BackupSelection.choose(automatic: true) }.disabled(library.historyWarning != nil)
                     Button("Refresh Catalog") { library.run("Connecting…") { try await library.refresh() } }
+                    Button("Organization Preview…") { inventory = true }.disabled(library.catalog == nil)
                     Button("Disconnect") { library.run("Disconnecting…") { try await cloud.disconnect() } }
+                } else if library.accountUnavailable {
+                    Label("Could not read the saved account", systemImage: "exclamationmark.triangle")
+                    Button("Retry Account Access") { library.retryAccount() }
                 } else {
                     Button("Sign in with Google") {
                         library.run("Complete sign-in in your browser…") {
@@ -44,14 +62,15 @@ struct CloudView: View {
                     }.buttonStyle(.borderedProminent)
                     Button("Configure Google client…") { setup = true }
                 }
-            }.disabled(library.job != nil)
+            }.disabled(library.job != nil) }
             if let warning = library.historyWarning { Text(warning).foregroundStyle(.orange) }
             transferStatus
             if library.catalog?.versions.isEmpty == true && library.job == nil {
                 Text("No saved backups for this account. Archive an item or refresh the catalog.")
             }
-            if history != nil { Button("Show all versions") { history = nil } }
-            List((library.catalog?.versions ?? []).filter { history == nil || ($0.series ?? $0.id) == history }) { item in
+            if history != nil { Button("Back to Backups") { history = nil; selected = nil } }
+            else if library.catalog != nil { Toggle("Show earlier versions", isOn: $showOlder) }
+            List(versions, selection: $selected) { item in
                 HStack {
                     Image(systemName: item.isFolder ? "folder" : "doc")
                     VStack(alignment:.leading) {
@@ -71,14 +90,17 @@ struct CloudView: View {
                     Spacer()
                     Menu("Version") {
                         Button("Check Contents") { library.verify([item]) }
-                        Button("Version History") { history = item.series ?? item.id }
+                        Button("Version History") { selected = item.id; history = item.series ?? item.id }
                         Button(library.pins.contains(item.id) ? "Unpin" : "Keep on This Mac") { library.togglePin(item) }
                     }.fixedSize().disabled(library.job != nil)
                     Button("Save Locally…") { review = SaveReviewRequest(item) }.disabled(!library.signedIn || library.job != nil)
-                }
+                }.tag(item.id)
             }
+            if let item = versions.first(where: { $0.id == selected }) { versionDetails(item) }
         }.sheet(item: $upload) { BackupReview(selection: $0) }
-        .onChange(of: library.catalog?.accountKey) { history = nil; upload = nil }
+        .focusedSceneValue(\.backupActions, backupActions)
+        .sheet(isPresented: $inventory) { if let catalog = library.catalog { DrivePreview(catalog: catalog) } }
+        .onChange(of: library.catalog?.accountKey) { history = nil; upload = nil; selected = nil; review = nil; inventory = false }
         .sheet(item: $review) { request in
             RestoreReview(request: request, busy: library.job != nil) { plan in
                 library.save(request.item, using: plan)
@@ -107,6 +129,24 @@ struct CloudView: View {
                 }
             }.padding(24).frame(width:440).onDisappear { clientSecret = "" }
         }.onAppear { library.open() }
+    }
+    private var backupActions: BackupActions? {
+        guard library.signedIn, library.job == nil, let item = versions.first(where: { $0.id == selected }) else { return nil }
+        return BackupActions(save: { review = SaveReviewRequest(item) }, check: { library.verify([item]) })
+    }
+
+    private func versionDetails(_ item: BackupSummary) -> some View {
+        let check = library.checks[item.id]
+        let associated = library.transfers.last { $0.version == item.id && !$0.export && $0.state == .complete }
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(item.name).font(.headline)
+            Text("Last check: " + (check?.checked.formatted() ?? "Not checked"))
+            Text("Last observed location: " + (check?.path ?? associated?.target ?? "Unknown"))
+                .textSelection(.enabled).lineLimit(2).truncationMode(.middle)
+            if let rule = library.rules.first(where: { $0.id == associated?.schedule }) {
+                Text(rule.paused ? "Schedule paused" : "Automatic backup every \(rule.minutes) minutes while running")
+            }
+        }.font(.callout)
     }
     @ViewBuilder private var transferStatus: some View {
         if let job = library.job {

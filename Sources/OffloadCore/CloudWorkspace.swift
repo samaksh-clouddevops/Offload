@@ -38,6 +38,50 @@ public actor CloudWorkspace {
         guard let account = try GoogleLogin.cachedAccount() else { return nil }
         return try catalog(for: account).snapshot()
     }
+
+    public func previewOrganization(_ selection: DriveSelection, account: String) async throws -> OrganizationPreview {
+        try begin(); defer { busy = false }
+        let catalog = try await verifiedCatalog()
+        guard catalog.account.key == account else { throw OrganizationPlan.Problem.wrongAccount }
+        return try await drive.organizationPreview(ids: selection.ids, account: account, protected: catalog.protectedOrganizationIDs())
+    }
+
+    public func organizationHistory(account: String) throws -> [OrganizationPlan] {
+        guard let catalog = try cachedCatalog(), catalog.accountKey == account else { throw OrganizationPlan.Problem.wrongAccount }
+        return try OrganizationJournal(directory: catalog.directory).history(account: account)
+    }
+
+    public func applyOrganization(_ preview: OrganizationPreview, selected: [String: String]) async throws {
+        try begin(); defer { busy = false }
+        try require(OrganizationPlan.writesEnabled, "Drive organization is read only in this build.")
+        let catalog = try await verifiedCatalog()
+        guard catalog.account.key == preview.account else { throw OrganizationPlan.Problem.wrongAccount }
+        let plan = try preview.approved(selected, at: Date())
+        try await execute(plan, catalog: catalog, undo: false)
+    }
+
+    public func resumeOrganization(_ id: UUID, account: String, undo: Bool) async throws {
+        try begin(); defer { busy = false }
+        try require(OrganizationPlan.writesEnabled, "Drive organization is read only in this build.")
+        let catalog = try await verifiedCatalog()
+        guard catalog.account.key == account else { throw OrganizationPlan.Problem.wrongAccount }
+        let plan = try OrganizationJournal(directory: catalog.directory).read(id, account: account)
+        try await execute(plan, catalog: catalog, undo: undo)
+    }
+
+    private func execute(_ approved: OrganizationPlan, catalog: RecoveryCatalog, undo: Bool) async throws {
+        // Re-import manifest references before each batch, including after a restart.
+        let skipped = try await catalog.refresh(from: drive)
+        try require(skipped == 0, "Resolve conflicting backup records before organizing Drive.")
+        let transfers = try catalog.snapshot().loadTransfers()
+        try require(!transfers.jobs.contains { $0.upload && ![.complete, .cancelled].contains($0.state) },
+                    "Finish pending uploads before organizing Drive.")
+        let journal = OrganizationJournal(directory: catalog.directory)
+        var plan = approved
+        var store = DriveOrganizationStore(drive: drive, account: catalog.account.key,
+                                           inventory: plan.inventory, protected: try catalog.protectedOrganizationIDs())
+        try await plan.apply(using: &store, undo: undo) { try journal.write($0) }
+    }
     public func review(_ urls: [URL], under scope: URL? = nil,
                        inspection: @escaping @Sendable (InspectionProgress) -> Void = { _ in }) async throws -> BackupBatch {
         try begin(); defer { busy = false }
@@ -89,7 +133,12 @@ public actor CloudWorkspace {
         }
         let root = try await drive.folder(tag:"root",name:"Offload",parent:nil)
         let manifests = try await drive.folder(tag:"recovery",name:"_Recovery_Manifests_",parent:root)
-        let parent = try await drive.folder(tag:job.id.uuidString,name:url.lastPathComponent,parent:root)
+        var destination = root
+        for name in job.location.components {
+            try Task.checkCancellation()
+            destination = try await drive.folder(tag: "location-" + name, name: name, parent: destination)
+        }
+        let parent = try await drive.folder(tag:job.id.uuidString,name:url.lastPathComponent,parent:destination)
         let result = try await engine.archive(url, operation: job.id, parent: parent, manifestParent: manifests,
                                               catalog: catalog.directory, reviewed: input, date: job.created,
                                               series: job.series, progress: progress)

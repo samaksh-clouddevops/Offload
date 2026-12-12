@@ -5,6 +5,24 @@ import CryptoKit
 import Darwin
 
 enum Vault {
+    enum Operation: String { case read, add, update, remove }
+    struct Failure: LocalizedError {
+        let operation: Operation
+        let status: OSStatus
+        var errorDescription: String? {
+            let guidance: String = switch status {
+            case errSecInteractionNotAllowed, errSecNotAvailable: "Unlock your login keychain and retry in the foreground."
+            case errSecUserCanceled: "Access was cancelled. Retry when you are ready."
+            case errSecAuthFailed, errSecMissingEntitlement: "Check the app’s signing identity and Keychain access, then retry."
+            case errSecDecode: "The saved item could not be decoded. Check your login keychain before reconnecting."
+            default: "Check Keychain access and retry."
+            }
+            return "Keychain \(operation.rawValue) failed (OSStatus \(status)). \(guidance)"
+        }
+    }
+    static func check(_ status: OSStatus, _ operation: Operation) throws {
+        guard status == errSecSuccess else { throw Failure(operation: operation, status: status) }
+    }
     static func query(_ name: String) -> [String:Any] {
         [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"local.offload.drive.v1",kSecAttrAccount as String:name]
     }
@@ -14,8 +32,9 @@ enum Vault {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(q as CFDictionary,&item)
         if status == errSecItemNotFound { return nil }
-        try require(status == errSecSuccess,"Could not read the Offload Keychain item.")
-        return item as? Data
+        try check(status, .read)
+        guard let data = item as? Data else { throw Failure(operation: .read, status: errSecDecode) }
+        return data
     }
     static func write(_ name: String,_ data: Data) throws {
         var q = query(name)
@@ -24,12 +43,12 @@ enum Vault {
         if result == errSecItemNotFound {
             q[kSecValueData as String] = data
             q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            try require(SecItemAdd(q as CFDictionary,nil) == errSecSuccess,"Could not save credentials in Keychain.")
-        } else { try require(result == errSecSuccess,"Could not update Keychain.") }
+            try check(SecItemAdd(q as CFDictionary,nil), .add)
+        } else { try check(result, .update) }
     }
     static func remove(_ name: String) throws {
         let status = SecItemDelete(query(name) as CFDictionary)
-        try require(status == errSecSuccess || status == errSecItemNotFound,"Could not remove the Keychain item.")
+        if status != errSecItemNotFound { try check(status, .remove) }
     }
 }
 private func base64url(_ data: Data) -> String {

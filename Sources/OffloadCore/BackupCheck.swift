@@ -38,8 +38,12 @@ public struct BackupCheck: Sendable {
     }
 
     public func covers(_ entry: Entry) -> Bool {
+        covers(path: entry.id)
+    }
+
+    func covers(path source: String) -> Bool {
         guard let path else { return false }
-        return entry.id == path || entry.id.hasPrefix(path + "/")
+        return source == path || source.hasPrefix(path + "/")
     }
 
     public func status(for entry: Entry, at now: Date) -> BackupStatus {
@@ -60,6 +64,36 @@ public struct BackupCheck: Sendable {
         case .missing: return .cloud
         default: return .unknown
         }
+    }
+}
+
+/// Resolve overlapping file and folder checks once per snapshot evaluation.
+struct BackupCheckIndex {
+    private var newest = [String: BackupCheck]()
+    private let now: Date
+
+    init(checks: [UUID: BackupCheck], now: Date) throws {
+        self.now = now
+        for check in checks.values {
+            try Task.checkCancellation()
+            guard let path = check.path else { continue }
+            if let prior = newest[path], !check.supersedes(prior, at: now) { continue }
+            newest[path] = check
+        }
+    }
+
+    func latest(for entry: Entry) -> BackupCheck? {
+        guard !newest.isEmpty else { return nil }
+        var path = entry.id, latest: BackupCheck?
+        while !path.isEmpty && path != "/" {
+            if let candidate = newest[path], latest.map({ candidate.supersedes($0, at: now) }) ?? true {
+                latest = candidate
+            }
+            let parent = (path as NSString).deletingLastPathComponent
+            if parent == path { break }
+            path = parent
+        }
+        return latest
     }
 }
 

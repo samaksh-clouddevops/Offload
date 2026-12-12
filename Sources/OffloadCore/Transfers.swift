@@ -40,12 +40,19 @@ public struct Transfer: Codable, Identifiable, Sendable {
     public var verified: Date?
     // Optional for journals created before repair tracking was added.
     public var pendingRepair: Bool?
+    public private(set) var approval: GuidedApproval?
+    // Missing for journals written before destination selection.
+    private var managedLocation: BackupLocation?
+    public var location: BackupLocation { approval?.location ?? managedLocation ?? .standard }
     public var needsRepair: Bool { pendingRepair == true && state == .complete && !upload && !export }
     public var upload: Bool { input != nil }
 
-    public init(_ input: BackupInput, account: String, series: UUID, schedule: UUID? = nil) {
+    public init(_ input: BackupInput, account: String, series: UUID, schedule: UUID? = nil, approval: GuidedApproval? = nil,
+                location: BackupLocation = .standard) {
         id = UUID(); version = id; created = Date()
         self.account = account; self.input = input; self.series = series; self.schedule = schedule
+        self.approval = approval
+        managedLocation = approval == nil ? location : nil
         total = input.bytes; target = input.id; export = false
     }
 
@@ -136,10 +143,16 @@ public struct TransferBook: Codable, Sendable {
         jobs.last { $0.state == .complete && $0.input?.grant.identity == grant.identity }
     }
 
-    public mutating func enqueue(_ input: BackupInput, schedule: UUID? = nil) {
+    public func latest(_ grant: BackupGrant, in location: BackupLocation) -> Transfer? {
+        jobs.last { $0.state == .complete && $0.input?.grant.identity == grant.identity && $0.location == location }
+    }
+
+    public mutating func enqueue(_ input: BackupInput, schedule: UUID? = nil, approval: GuidedApproval? = nil,
+                                 location: BackupLocation = .standard) {
         if jobs.contains(where: { $0.input?.grant.identity == input.grant.identity && ($0.state.active || $0.state == .queued) }) { return }
         let previous = latest(input.grant)
-        jobs.append(Transfer(input, account: account, series: previous?.series ?? UUID(), schedule: schedule))
+        jobs.append(Transfer(input, account: account, series: previous?.series ?? UUID(), schedule: schedule,
+                             approval: approval, location: location))
     }
 }
 
