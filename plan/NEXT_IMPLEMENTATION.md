@@ -1,6 +1,12 @@
 # Offload — next implementation plan
 
-**Planning baseline:** `457cef8`. This extends the [product roadmap](ROADMAP.md); it does not replace the [UI delivery order](MASTER_ROADMAP.md) or mark any [release checks](UI_ACCEPTANCE.md) complete.
+**Planning baseline:** `57805f7`. The latest commit delivered the A1 scan coverage and B1 project dependency models/tests; their packaged and live acceptance remains open. This plan extends the [product roadmap](ROADMAP.md); it does not replace the [UI delivery order](MASTER_ROADMAP.md) or mark any [release checks](UI_ACCEPTANCE.md) complete.
+
+## New request · intelligent revisions and cloud-only projects
+
+The implementation contract for the latest user request is [Intelligent archive and cloud-only library](INTELLIGENT_ARCHIVE_AND_CLOUD_ONLY.md). It addresses the revision-heavy FL Studio list and missing project archive action shown in the screenshots. Implement its slices A–E in order: explain version families; open an exact folder archive review; bind removal to a fully verified archive and unchanged source; maintain an account-scoped cloud-only library row; then add the separately confirmed, Trash-only local removal and restore state.
+
+**Do not offer local removal from the current build.** A backup suggestion, matching name, timestamp, duplicate hash or upload reaching 100% is insufficient. Keep cleanup gated until C–E and the release checks in that plan pass.
 
 ## Local handoff — A1 and B1
 
@@ -9,19 +15,17 @@
 - These are isolated core models. Enumeration, persistence, project UI and backup approvals are unchanged. Before A2/B2 integration run `swift test --filter 'scanCoverage|projectDependency'` on the repaired macOS revision, followed by the full suite.
 - Windows validation: Swift 6 parsed 59 source/test files. The focused SwiftPM command exited 1 at `Could not initialize build system` before tests ran. A separate executable compiled the two models and their test files with the existing `Entry` and `Snapshot` definitions in one module. Swift Testing passed all 12 tests (5 scan, 7 project; exit 0). This did not build the macOS package.
 
-## What can start while the build is being fixed?
+## Next implementation order
 
-The existing developer owns the failing [macOS run](https://github.com/samaksh-clouddevops/Offload/actions/runs/48998532065), packaging, Keychain continuity and regressions. Keep that work separate. Before integration, compare against the repaired revision and rerun the relevant tests there.
-
-| Order | User question | First deliverable | Dependency |
-| --- | --- | --- | --- |
-| A1 | What did my scan miss? | Coverage model and deterministic fixtures | Start now, no SwiftUI or Drive changes |
-| B1 | What might be missing from my music project? | Dependency evidence model and fixtures | Start alongside A1 using synthetic entries |
-| A2 | Can I trust the saved scan after a restart? | Root identity, safe publication and coverage display | A1 and coordination on scanner/UI changes |
-| B2 | Can I review a consolidated project before backup? | Project checklist and fresh folder review | B1 and A2 for current scope and coverage |
-| C | Which copies have I already compared? | Persistent, read-only duplicate review | A2; use B1 for dependency warnings |
-| D | Can Offload tell me when my index is outdated? | Opt-in change detection, then incremental indexing | A2 and a measured full-scan baseline |
-| E | When should scheduled transfers wait? | User-controlled network and power preferences | Independent policy tests; integrate after transfer regression checks |
+| Order | Work | Exit condition |
+| --- | --- | --- |
+| 1 | A2 · publish scan coverage and root identity | Restart, replacement volume, skipped paths, cancellation and concurrent windows retain correct scope and coverage. |
+| 2 | New A/B · version families and intelligent archive review | Similar revisions are explained without calling them exact duplicates or selecting a final copy; review cancellation creates no upload. |
+| 3 | B2 · dependency-aware whole-project review | Exact project scope and unresolved dependencies remain visible through backup approval. |
+| 4 | New C · manifest-bound archive readiness | Only a complete, digest-verified, current archive can expose the separately labeled local-removal review. |
+| 5 | New D/E · cloud-only record, Trash transition and restore | Account-scoped row survives restart/offline state; removal is explicit and recoverable; restore is complete and verified. |
+| 6 | C/D · duplicate review history and index freshness | Revalidate persistent duplicate decisions and reconcile incremental scans against a full scan. |
+| 7 | Product release | Run [UI acceptance](UI_ACCEPTANCE.md) and [core tests](TEST_PLAN.md) on the same packaged revision. |
 
 ## A — trustworthy scans (product phase 1)
 

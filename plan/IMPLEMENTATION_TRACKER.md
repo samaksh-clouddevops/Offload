@@ -16,6 +16,7 @@ Track each slice separately from the [target design](UI_SCREENS.md). “Local”
 | UI-8 / UI-9 | Local | Thumbnail grid, installer warnings and duplicate comparison. Check local-only previews, cache behavior, hard links and accessibility. |
 | UI-10 to UI-12 | Local | Commands, Settings, Help, opt-in menu bar and notifications, onboarding and icon generation. Verify permissions and packaged appearance. |
 | UI-13 | Open | Run [packaged acceptance](UI_ACCEPTANCE.md) and [core tests](TEST_PLAN.md) on the same revision. |
+| Revision families + project archive/cloud-only library | Planned | Follow [intelligent archive plan](INTELLIGENT_ARCHIVE_AND_CLOUD_ONLY.md) and new UI-14–UI-16 gates. No local-removal action in current builds; future removal requires a separate verified archive, explicit confirmation and macOS Trash recovery. |
 
 No local cleanup, remote deletion, new OAuth scope or automatic approval is part of this rollout.
 
@@ -26,3 +27,4 @@ No local cleanup, remote deletion, new OAuth scope or automatic approval is part
 - `swift test --filter 'organization|guided|explorer|keychain|scheduledBackup'` exited 1 on Windows with `Could not initialize build system` before tests ran. On macOS rerun the filter, including `guidedApprovalStaysWithItsSourceAfterJournalReload`, then run `swift test` and package the app. Verify signing continuity with the same signing identity on both builds. Check the [packaged acceptance list](UI_ACCEPTANCE.md) before release.
 - Start with **Overview → See All → Review Files**. Check exact membership, no preselection, no upload on review or cancellation, **Show All Files**, scan cancellation and independent window selections. Verify VoiceOver and Keychain continuity separately. Live Drive testing of this revision is pending.
 - Confirmation rechecks the group, file metadata and account context. The existing account-specific transfer journal stores one approval per selected file under a shared plan ID. At dispatch or retry, a changed pin set or changed, lost or expired covering check sends the affected job to fresh review. The archive workflow separately revalidates the account, grant and content fingerprint. A queued job does not follow later window selections.
+- macOS, `57805f7` plus local build fixes: `swift test` passed all 75 tests; `swift build -c release` passed. These are local build/test results, not packaged UI acceptance or live Drive verification.
