@@ -1,0 +1,156 @@
+import Foundation
+
+private struct DriveItem: Decodable {
+    let id: String
+    let size: String?
+    let sha256Checksum: String?
+    let trashed: Bool?
+}
+private struct DriveList: Decodable { let files: [DriveItem]; let nextPageToken: String? }
+actor Drive: ArchiveService {
+    let login: GoogleLogin
+    private let transport: URLSession
+    private let tokenProvider: @Sendable (Bool) async throws -> String
+    private let loadSession: @Sendable (String) throws -> Data?
+    private let saveSession: @Sendable (String,Data) throws -> Void
+    private let clearSession: @Sendable (String) throws -> Void
+    init(transport: URLSession = .shared, token: (@Sendable (Bool) async throws -> String)? = nil,
+         load: @escaping @Sendable (String) throws -> Data? = Vault.read,
+         save: @escaping @Sendable (String,Data) throws -> Void = Vault.write,
+         clear: @escaping @Sendable (String) throws -> Void = Vault.remove) {
+        let login = GoogleLogin()
+        self.login = login
+        self.transport = transport
+        tokenProvider = token ?? { try await login.token(refresh:$0) }
+        loadSession = load; saveSession = save; clearSession = clear
+    }
+    private let api = "https://www.googleapis.com/drive/v3/files"
+    func list(query: String) async throws -> [String] {
+        var result = [String](), next: String?
+        repeat {
+            var components = URLComponents(string:api)!
+            components.queryItems = [URLQueryItem(name:"q",value:"trashed=false and "+query),URLQueryItem(name:"fields",value:"nextPageToken,files(id)"),URLQueryItem(name:"pageSize",value:"100")]
+            if let next { components.queryItems?.append(URLQueryItem(name:"pageToken",value:next)) }
+            let (data,_) = try await send(URLRequest(url:components.url!))
+            let list = try JSONDecoder().decode(DriveList.self,from:data)
+            result += list.files.map(\.id)
+            next = list.nextPageToken
+        } while next != nil
+        return result
+    }
+    func folder(tag: String, name: String, parent: String?) async throws -> String {
+        let filter = "mimeType='application/vnd.google-apps.folder' and appProperties has { key='offloadRole' and value='\(tag)' }"
+        let ids = try await list(query:filter+(parent.map { " and '\($0)' in parents" } ?? ""))
+        if let first = ids.first { return first }
+        var body: [String:Any] = ["name":name,"mimeType":"application/vnd.google-apps.folder","appProperties":["offloadRole":tag]]
+        if let parent { body["parents"] = [parent] }
+        var req = URLRequest(url:URL(string:api)!)
+        req.httpMethod = "POST"
+        req.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject:body)
+        let (data,_) = try await send(req)
+        return try JSONDecoder().decode(DriveItem.self,from:data).id
+    }
+    private func send(_ request: URLRequest, allow: [Int] = []) async throws -> (Data,HTTPURLResponse) {
+        for attempt in 0...1 {
+            var req = request
+            req.setValue("Bearer "+(try await tokenProvider(attempt == 1)),forHTTPHeaderField:"Authorization")
+            let (data,response) = try await transport.data(for:req)
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            if http.statusCode == 401 && attempt == 0 { continue }
+            try require((200..<300).contains(http.statusCode) || allow.contains(http.statusCode),"Drive returned HTTP \(http.statusCode). Retry after checking your connection, account and quota.")
+            return (data,http)
+        }
+        throw URLError(.userAuthenticationRequired)
+    }
+    private func itemURL(_ id: String) throws -> URL {
+        try require(!id.isEmpty && id.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95 },"Invalid Drive file ID.")
+        return URL(string:api+"/"+id)!
+    }
+    func metadata(_ id: String) async throws -> RemoteMetadata {
+        let url = try itemURL(id).appending(queryItems:[URLQueryItem(name:"fields",value:"id,size,sha256Checksum,trashed")])
+        let (data,_) = try await send(URLRequest(url:url))
+        let item = try JSONDecoder().decode(DriveItem.self,from:data)
+        guard item.trashed == false, let size = item.size.flatMap(Int64.init) else { throw ArchiveFailure.reason("Cloud file is unavailable.") }
+        return RemoteMetadata(size:size,sha256:item.sha256Checksum)
+    }
+    func download(_ id: String,to url: URL) async throws {
+        let remote = try itemURL(id).appending(queryItems:[URLQueryItem(name:"alt",value:"media")])
+        for attempt in 0...1 {
+            var req = URLRequest(url:remote)
+            req.setValue("Bearer "+(try await tokenProvider(attempt == 1)),forHTTPHeaderField:"Authorization")
+            let (temp,response) = try await transport.download(for:req)
+            defer { try? FileManager.default.removeItem(at:temp) }
+            let status = (response as? HTTPURLResponse)?.statusCode
+            if status == 401 && attempt == 0 { continue }
+            try require(status == 200,"Drive download failed.")
+            try FileManager.default.copyItem(at:temp,to:url)
+            return
+        }
+        throw URLError(.userAuthenticationRequired)
+    }
+    func upload(_ url: URL,name: String,key: String,parent: String) async throws -> String {
+        _ = try itemURL(parent)
+        let existing = try await list(query:"'\(parent)' in parents and appProperties has { key='offloadKey' and value='\(key)' }")
+        if let id = existing.first { return id }
+        let slot = "session-\(parent)-\(key)"
+        guard let size = try url.resourceValues(forKeys:[.fileSizeKey]).fileSize else { throw CocoaError(.fileReadUnknown) }
+        var session = try loadSession(slot).flatMap { String(data:$0,encoding:.utf8) }.flatMap(URL.init(string:))
+        var probe = session != nil
+        let file = try FileHandle(forReadingFrom:url)
+        defer { try? file.close() }
+        var offset = 0, retries = 0
+        while true {
+            try Task.checkCancellation()
+            if session == nil {
+                var req = URLRequest(url:URL(string:"https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id")!)
+                req.httpMethod = "POST"
+                req.setValue("application/json",forHTTPHeaderField:"Content-Type")
+                req.setValue(String(size),forHTTPHeaderField:"X-Upload-Content-Length")
+                req.httpBody = try JSONSerialization.data(withJSONObject:["name":name,"parents":[parent],"appProperties":["offloadKey":key]])
+                let (_,response) = try await send(req)
+                guard let location = response.value(forHTTPHeaderField:"Location"), let endpoint = URL(string:location), endpoint.scheme == "https", endpoint.host == "www.googleapis.com" else { throw URLError(.badServerResponse) }
+                try saveSession(slot,Data(location.utf8))
+                session = endpoint
+                probe = false
+                offset = 0
+            }
+            var req = URLRequest(url:session!)
+            req.httpMethod = "PUT"
+            req.setValue("application/octet-stream",forHTTPHeaderField:"Content-Type")
+            if probe {
+                req.setValue("bytes */\(size)",forHTTPHeaderField:"Content-Range")
+                req.httpBody = Data()
+            } else if size == 0 {
+                req.httpBody = Data()
+            } else {
+                try file.seek(toOffset:UInt64(offset))
+                let length = min(8*1024*1024,size-offset)
+                guard length > 0, let chunk = try file.read(upToCount:length), chunk.count == length else { throw ArchiveFailure.reason("Source changed while reading a chunk.") }
+                req.httpBody = chunk
+                req.setValue("bytes \(offset)-\(offset+length-1)/\(size)",forHTTPHeaderField:"Content-Range")
+            }
+            do {
+                let (data,http) = try await send(req,allow:[308,404,410,429,500,502,503,504])
+                switch http.statusCode {
+                case 200,201:
+                    let item = try JSONDecoder().decode(DriveItem.self,from:data)
+                    try clearSession(slot)
+                    return item.id
+                case 404,410:
+                    try clearSession(slot)
+                    throw ArchiveFailure.reason("Upload session expired. Retry to start a fresh session.")
+                case 308:
+                    let range = http.value(forHTTPHeaderField:"Range")
+                    let end = range?.split(separator:"-").last.flatMap { Int($0) } ?? -1
+                    try require(end >= -1 && end < size && (probe || end+1 > offset),"Drive acknowledged an invalid byte range.")
+                    offset = end+1; probe = false; retries = 0
+                default: throw URLError(.networkConnectionLost)
+                }
+            } catch let error as URLError where retries < 4 && error.code != .cancelled {
+                retries += 1; probe = true
+                try await Task.sleep(for:.seconds(1 << retries))
+            }
+        }
+    }
+}
