@@ -14,6 +14,7 @@ private actor MemoryDrive: ArchiveService {
     func interruptDownload() { interrupt = true }
     func fail(_ url: URL?) { mutate = url }
     func damage() { corrupt = true }
+    func lose(_ id: String) { files[id] = nil }
     func deny() { refuse = true }
     func upload(_ url: URL,name: String,key: String,parent: String) throws -> String {
         if refuse { throw URLError(.userAuthenticationRequired) }
@@ -46,6 +47,53 @@ private func directory() throws -> URL {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at:url,withIntermediateDirectories:false)
     return url
+}
+
+@Test func unchangedBackupRequiresCompleteDriveVersionAndOldVersionsRestore() async throws {
+    let root = try directory(), records = try directory(), out = try directory()
+    defer { for url in [root, records, out] { try? FileManager.default.removeItem(at: url) } }
+    let catalog = try RecoveryCatalog(root: records, account: DriveAccount(permissionID: "owner", label: nil))
+    let source = root.appendingPathComponent("track"), group = UUID()
+    let drive = MemoryDrive(), engine = ArchiveEngine(service: drive)
+    try Data([1]).write(to: source)
+    let initial = try engine.inventory(source)
+    let first = try await engine.archive(source, operation: UUID(), parent: "p", manifestParent: "m", catalog: catalog.directory, series: group)
+    #expect(first.original.isEmpty)
+    let uploaded = try await drive.recovery()
+    #expect(try uploaded.summary(for: catalog.account).originalParent == nil)
+    let reopened = try RecoveryCatalog(root: records, account: catalog.account).snapshot()
+    #expect(reopened.versions.first?.originalParent == root.path)
+    #expect(reopened.versions.first?.series == group)
+    #expect(try await engine.reusable(first, inventory: initial, catalog: catalog))
+    try Data([2]).write(to: source)
+    let changed = try engine.inventory(source)
+    #expect(try await !engine.reusable(first, inventory: changed, catalog: catalog))
+    let second = try await engine.archive(source, operation: UUID(), parent: "p2", manifestParent: "m", catalog: catalog.directory, series: group)
+    #expect(first.id != second.id && first.series == second.series)
+    let old = try await engine.restore(first, into: out, named: "old")
+    let new = try await engine.restore(second, into: out, named: "new")
+    #expect(try Data(contentsOf: old) == Data([1]))
+    #expect(try Data(contentsOf: new) == Data([2]))
+    let missing = try #require(second.members.first?.remote)
+    await drive.lose(missing)
+    #expect(try await !engine.reusable(second, inventory: changed, catalog: catalog))
+}
+
+@Test func batchReviewSkipsInvalidSourcesAndRejectsEditsAfterReview() async throws {
+    let root = try directory(), records = try directory()
+    defer { for url in [root, records] { try? FileManager.default.removeItem(at: url) } }
+    let source = root.appendingPathComponent(".hidden")
+    try Data([1]).write(to: source)
+    let drive = MemoryDrive(), engine = ArchiveEngine(service: drive)
+    let account = try DriveAccount(permissionID: "owner", label: nil)
+    let batch = try engine.review([source, root, root, records], account: account, protected: records)
+    #expect(batch.items.count == 1 && batch.bytes == 1 && batch.skipped.count == 1)
+    let input = try #require(batch.items.first)
+    try Data([2]).write(to: source)
+    await #expect(throws: ArchiveFailure.self) {
+        try await engine.archive(root, operation: UUID(), parent: "p", manifestParent: "m", catalog: records, reviewed: input)
+    }
+    #expect(await drive.files.isEmpty)
 }
 @Test func verifiedProjectRoundTripFromCloudManifest() async throws {
     let root = try directory(), out = try directory(), catalog = try directory()
@@ -213,11 +261,28 @@ private func directory() throws -> URL {
     #expect(result.needsRepair)
     #expect(try Data(contentsOf: result.url) == Data([3]))
     let downloads = await drive.downloads
+    let snapshot = try catalog.snapshot()
+    var book = TransferBook(account: account.key)
+    let transfer = Transfer(item, plan: plan)
+    book.jobs.append(transfer)
+    book.finish(transfer.id, state: .complete, detail: "Verified", version: item.id, needsRepair: result.needsRepair)
+    book.compactHistory()
+    try snapshot.persist(book)
+    var reopened = try snapshot.loadTransfers()
+    let pending = try #require(reopened.jobs.first)
+    #expect(pending.needsRepair && pending.bytes == item.bytes)
+    #expect(throws: ArchiveFailure.self) { try catalog.repair(pending, for: item, selected: source) }
     try fm.moveItem(at: location, to: root.appendingPathComponent("blocker"))
     try Data([9]).write(to: result.url)
     #expect(throws: ArchiveFailure.self) { try result.repaired(in: catalog) }
+    #expect(throws: ArchiveFailure.self) { try catalog.repair(pending, for: item, selected: result.url) }
     #expect(!fm.fileExists(atPath: location.path))
     try Data([3]).write(to: result.url)
+    let restored = try catalog.repair(pending, for: item, selected: result.url)
+    #expect(restored.alreadyLocal && !restored.needsRepair)
+    reopened.resolveRepair(version: item.id, target: pending.target)
+    try snapshot.persist(reopened)
+    #expect(try snapshot.loadTransfers().jobs.first?.needsRepair == false)
     let repaired = try result.repaired(in: catalog)
     #expect(!repaired.needsRepair)
     #expect(try RestoreDestination.saved(for: item, in: catalog)?.savedName == "song")

@@ -14,11 +14,14 @@ enum Launcher {
             let source = URL(fileURLWithPath:args[2],isDirectory:true)
             let destination = URL(fileURLWithPath:args[3],isDirectory:true)
             let cloud = CloudWorkspace.shared
-            let existing = Set(try await cloud.versions().map(\.id))
             if try await !cloud.connected() { try await cloud.connect() }
-            try await cloud.archive(source)
-            let versions = try await cloud.versions().filter { !existing.contains($0.id) && $0.name == source.lastPathComponent }
-            guard versions.count == 1, let version = versions.first else { throw CocoaError(.fileReadCorruptFile) }
+            let batch = try await cloud.review([source])
+            guard let input = batch.items.first else { throw CocoaError(.fileReadNoPermission) }
+            let upload = Transfer(input, account: batch.account, series: UUID())
+            let id = try await cloud.archive(upload, previous: nil) { _ in }
+            guard let version = try await cloud.cachedCatalog()?.versions.first(where: { $0.id == id }) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
             try await cloud.restore(version,into:destination)
             print("Restored verified archive \(version.id)")
         } catch {

@@ -9,7 +9,7 @@ enum ArchiveFailure: LocalizedError {
 func require(_ condition: Bool, _ message: String) throws {
     if !condition { throw ArchiveFailure.reason(message) }
 }
-func checksum(_ url: URL) throws -> String {
+func checksum(_ url: URL, onChunk: (Int) -> Void = { _ in }) throws -> String {
     let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
     guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -20,16 +20,23 @@ func checksum(_ url: URL) throws -> String {
     while let data = try handle.read(upToCount: 1024*1024), !data.isEmpty {
         try Task.checkCancellation()
         hash.update(data:data)
+        onChunk(data.count)
     }
     return hash.finalize().map { String(format:"%02x",$0) }.joined()
 }
 
 protocol ArchiveService: Sendable {
     func upload(_ url: URL, name: String, key: String, parent: String) async throws -> String
+    func upload(_ url: URL, name: String, key: String, parent: String,
+                acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String
     func metadata(_ id: String) async throws -> RemoteMetadata
     func download(_ id: String, to: URL, progress: @escaping @Sendable (Int64) -> Void) async throws
 }
 extension ArchiveService {
+    func upload(_ url: URL, name: String, key: String, parent: String,
+                acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String {
+        try await upload(url, name: name, key: key, parent: parent)
+    }
     func download(_ id: String, to url: URL) async throws {
         try await download(id, to: url, progress: { _ in })
     }
@@ -67,7 +74,8 @@ public struct BackupSummary: Identifiable, Equatable, Sendable {
     public let bytes: Int64
     public let fileCount: Int
     let accountKey: String
-    let originalParent: String?
+    var originalParent: String?
+    public internal(set) var series: UUID?
 }
 
 public struct RecoveryManifest: Codable, Identifiable, Sendable, Equatable {
@@ -78,6 +86,7 @@ public struct RecoveryManifest: Codable, Identifiable, Sendable, Equatable {
     let parent: String
     let archived: Date
     let members: [Member]
+    var series: UUID?
     func totals() throws -> (bytes: Int64, count: Int) {
         try validate()
         var bytes: Int64 = 0
@@ -96,7 +105,7 @@ public struct RecoveryManifest: Codable, Identifiable, Sendable, Equatable {
         let path = original as NSString
         let hint = original.hasPrefix("/") && path.lastPathComponent == name ? path.deletingLastPathComponent : nil
         return BackupSummary(id: id, name: name, archived: archived, isFolder: members[0].digest == nil,
-                             bytes: bytes, fileCount: count, accountKey: account.key, originalParent: hint)
+                             bytes: bytes, fileCount: count, accountKey: account.key, originalParent: hint, series: series)
     }
     func validate() throws {
         func safe(_ piece: String) -> Bool {
@@ -113,25 +122,63 @@ public struct RecoveryManifest: Codable, Identifiable, Sendable, Equatable {
     }
 }
 
+public struct InspectionProgress: Sendable {
+    public let name: String
+    public let files: Int
+    public let bytes: Int64
+    public let seconds: TimeInterval
+}
+
 struct ArchiveEngine {
     let service: any ArchiveService
+    var inspection: @Sendable (InspectionProgress) -> Void = { _ in }
     func inventory(_ root: URL) throws -> [Member] {
+        try Self.localInventory(root, inspection: inspection)
+    }
+    static func localInventory(_ root: URL, inspection: (InspectionProgress) -> Void = { _ in }) throws -> [Member] {
         var result = [Member]()
+        let start = ProcessInfo.processInfo.systemUptime
+        var last = start, files = 0, bytes: Int64 = 0
+        func report(_ url: URL, force: Bool = false) {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard force || now - last >= 0.25 else { return }
+            inspection(InspectionProgress(name: url.lastPathComponent, files: files, bytes: bytes, seconds: now - start))
+            last = now
+        }
         func visit(_ url: URL, path: [String]) throws {
             try Task.checkCancellation()
+            try require(!url.lastPathComponent.hasPrefix(".offload-"), "A staging folder is present. Review the source later.")
+            guard let info = try RestoreFolder.info(url), RestoreFolder.isLocal(url, info) else {
+                throw ArchiveFailure.reason("A source is missing, linked or not stored locally.")
+            }
             let v = try url.resourceValues(forKeys:[.isSymbolicLinkKey,.isRegularFileKey,.isDirectoryKey,.fileSizeKey,.contentModificationDateKey,.isUbiquitousItemKey])
             try require(v.isSymbolicLink != true && v.isUbiquitousItem != true, "Links and cloud-managed items require separate review.")
             let dir = v.isDirectory == true
             try require(dir || v.isRegularFile == true, "Unsupported filesystem item.")
             guard let modified = v.contentModificationDate else { throw CocoaError(.fileReadUnknown) }
-            result.append(Member(path:path,size:dir ? 0 : Int64(v.fileSize ?? 0),modified:modified,digest:dir ? nil : try checksum(url),remote:nil))
+            var digest: String?
+            if !dir {
+                digest = try checksum(url) { count in
+                    bytes += Int64(count)
+                    report(url)
+                }
+                files += 1
+            }
+            report(url)
+            result.append(Member(path:path,size:dir ? 0 : Int64(v.fileSize ?? 0),modified:modified,digest:digest,remote:nil))
             if dir {
                 for child in try FileManager.default.contentsOfDirectory(at:url,includingPropertiesForKeys:nil).sorted(by:{ $0.path < $1.path }) {
                     try visit(child,path:path+[child.lastPathComponent])
                 }
             }
+            guard let after = try RestoreFolder.info(url), after.st_dev == info.st_dev, after.st_ino == info.st_ino,
+                  after.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec,
+                  after.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec else {
+                throw ArchiveFailure.reason("The source changed during inspection. Try again when it is stable.")
+            }
         }
         try visit(root,path:[])
+        report(root, force: true)
         return result
     }
     func verify(_ id: String, size: Int64, digest: String) async throws {
@@ -143,27 +190,49 @@ struct ArchiveEngine {
         try await service.download(id,to:temp)
         try require(try checksum(temp) == digest,"Downloaded copy failed verification.")
     }
-    func archive(_ root: URL, operation: UUID, parent: String, manifestParent: String, catalog: URL) async throws -> RecoveryManifest {
+    func archive(_ root: URL, operation: UUID, parent: String, manifestParent: String, catalog: URL,
+                 reviewed: BackupInput? = nil, date: Date = Date(), series: UUID? = nil,
+                 progress: @escaping @Sendable (TransferUpdate) -> Void = { _ in }) async throws -> RecoveryManifest {
         let initial = try inventory(root)
+        if let reviewed { try reviewed.validate(initial) }
         var receipts = initial
+        var completed: Int64 = 0
         for (i,m) in initial.enumerated() {
+            try Task.checkCancellation()
             guard let digest = m.digest else { continue }
             let url = m.path.reduce(root) { $0.appendingPathComponent($1) }
-            let id = try await service.upload(url,name:url.lastPathComponent,key:"\(operation)-\(i)-\(digest)",parent:parent)
+            let offset = completed
+            progress(TransferUpdate(.running, completed, url.lastPathComponent))
+            let id = try await service.upload(url,name:url.lastPathComponent,key:"\(operation)-\(i)-\(digest)",parent:parent) { bytes in
+                progress(TransferUpdate(.running, offset + min(m.size, max(0, bytes)), url.lastPathComponent))
+            }
+            completed += m.size
+            progress(TransferUpdate(.verifying, completed, url.lastPathComponent))
             try await verify(id,size:m.size,digest:digest)
             receipts[i].remote = id
         }
         try require(try inventory(root) == initial,"The source changed during archival. Start a new version.")
-        let manifest = RecoveryManifest(id:operation,name:root.lastPathComponent,version:1,original:root.path,parent:parent,archived:Date(),members:receipts)
+        let manifest = RecoveryManifest(id:operation,name:root.lastPathComponent,version:1,original:"",parent:parent,archived:date,members:receipts,series:series)
         try manifest.validate()
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at:temp) }
-        let data = try JSONEncoder().encode(manifest)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(manifest)
+        try require(data.count <= 64*1024*1024, "This backup is too large for a recovery record. Select smaller folders.")
         try data.write(to:temp,options:.atomic)
         let digest = try checksum(temp)
+        try Task.checkCancellation()
         let id = try await service.upload(temp,name:"\(operation).json",key:"manifest-\(operation)-\(digest)",parent:manifestParent)
         try await verify(id,size:Int64(data.count),digest:digest)
-        try data.write(to:catalog.appendingPathComponent("\(operation).json"),options:.atomic)
+        let file = catalog.appendingPathComponent("\(operation).json")
+        if FileManager.default.fileExists(atPath: file.path) {
+            try require(try Data(contentsOf: file) == data, "Conflicting backup version. Refresh the catalog.")
+        } else { try data.write(to:file,options:.withoutOverwriting) }
+        try RecoveryCatalog.recordRemote(id, for: operation, in: catalog)
+        // Keep the optional hint on this Mac, separate from the portable manifest and write grants.
+        try? Data(root.deletingLastPathComponent().path.utf8).write(
+            to: catalog.appendingPathComponent("origin-\(operation).txt"), options: .atomic)
         return manifest
     }
     @discardableResult

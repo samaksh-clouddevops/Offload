@@ -4,6 +4,7 @@ import CryptoKit
 struct DriveAccount: Codable, Equatable, Sendable {
     let key: String
     let label: String
+    var available: Int64?
 
     init(permissionID: String, label: String?) throws {
         try require(!permissionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -12,6 +13,16 @@ struct DriveAccount: Codable, Equatable, Sendable {
         key = SHA256.hash(data: Data(permissionID.utf8)).map { String(format: "%02x", $0) }.joined()
         if let label, !label.isEmpty { self.label = label }
         else { self.label = "Google Drive · \(key.prefix(8))" }
+    }
+}
+
+struct DriveQuota: Decodable {
+    let limit: String?
+    let usage: String?
+    var available: Int64? {
+        guard let limit = limit.flatMap(Int64.init), let usage = usage.flatMap(Int64.init),
+              limit >= 0, usage >= 0 else { return nil }
+        return max(0, limit - usage)
     }
 }
 
@@ -64,14 +75,17 @@ actor Drive: RecoverySource {
                 let displayName: String?
             }
             let user: User
+            let storageQuota: DriveQuota?
         }
         uploadAccount = nil
         let url = URL(string: "https://www.googleapis.com/drive/v3/about")!.appending(queryItems: [
-            URLQueryItem(name: "fields", value: "user(permissionId,emailAddress,displayName)")
+            URLQueryItem(name: "fields", value: "user(permissionId,emailAddress,displayName),storageQuota(limit,usage)")
         ])
         let (data, _) = try await send(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
-        let user = try JSONDecoder().decode(About.self, from: data).user
-        let account = try DriveAccount(permissionID: user.permissionId, label: user.emailAddress ?? user.displayName)
+        let about = try JSONDecoder().decode(About.self, from: data)
+        let user = about.user
+        var account = try DriveAccount(permissionID: user.permissionId, label: user.emailAddress ?? user.displayName)
+        account.available = about.storageQuota?.available
         uploadAccount = account
         return account
     }
@@ -102,12 +116,30 @@ actor Drive: RecoverySource {
         return try JSONDecoder().decode(DriveItem.self,from:data).id
     }
     private func send(_ request: URLRequest, allow: [Int] = []) async throws -> (Data,HTTPURLResponse) {
+        // Only replay reads here. The resumable PUT loop probes Drive before replaying any bytes.
+        guard request.httpMethod == "GET" else { return try await sendOnce(request, allow: allow) }
+        return try await retryRead { try await self.sendOnce(request, allow: allow) }
+    }
+    private func retryRead<T: Sendable>(_ action: () async throws -> T) async throws -> T {
+        var retries = 0
+        while true {
+            try Task.checkCancellation()
+            do { return try await action() }
+            catch let error as URLError where retries < 2 && [.timedOut, .networkConnectionLost, .cannotConnectToHost].contains(error.code) {
+                retries += 1
+                try await Task.sleep(for: .seconds(1 << retries))
+            }
+        }
+    }
+    private func sendOnce(_ request: URLRequest, allow: [Int]) async throws -> (Data,HTTPURLResponse) {
         for attempt in 0...1 {
             var req = request
             req.setValue("Bearer "+(try await tokenProvider(attempt == 1)),forHTTPHeaderField:"Authorization")
             let (data,response) = try await transport.data(for:req)
             guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
             if http.statusCode == 401 && attempt == 0 { continue }
+            if http.statusCode == 401 { throw URLError(.userAuthenticationRequired) }
+            if req.httpMethod == "GET" && [429, 500, 502, 503, 504].contains(http.statusCode) { throw URLError(.networkConnectionLost) }
             try require((200..<300).contains(http.statusCode) || allow.contains(http.statusCode),"Drive returned HTTP \(http.statusCode). Retry after checking your connection, account and quota.")
             return (data,http)
         }
@@ -119,12 +151,17 @@ actor Drive: RecoverySource {
     }
     func metadata(_ id: String) async throws -> RemoteMetadata {
         let url = try itemURL(id).appending(queryItems:[URLQueryItem(name:"fields",value:"id,size,sha256Checksum,trashed")])
-        let (data,_) = try await send(URLRequest(url:url))
+        let (data,response) = try await send(URLRequest(url:url, cachePolicy: .reloadIgnoringLocalCacheData), allow: [404])
+        if response.statusCode == 404 { throw URLError(.fileDoesNotExist) }
         let item = try JSONDecoder().decode(DriveItem.self,from:data)
+        if item.trashed == true { throw URLError(.fileDoesNotExist) }
         guard item.trashed == false, let size = item.size.flatMap(Int64.init) else { throw ArchiveFailure.reason("Cloud file is unavailable.") }
         return RemoteMetadata(size:size,sha256:item.sha256Checksum)
     }
     func download(_ id: String, to url: URL, progress: @escaping @Sendable (Int64) -> Void) async throws {
+        try await retryRead { try await self.downloadOnce(id, to: url, progress: progress) }
+    }
+    private func downloadOnce(_ id: String, to url: URL, progress: @escaping @Sendable (Int64) -> Void) async throws {
         let remote = try itemURL(id).appending(queryItems:[URLQueryItem(name:"alt",value:"media")])
         for attempt in 0...1 {
             try Task.checkCancellation()
@@ -134,7 +171,9 @@ actor Drive: RecoverySource {
             defer { try? FileManager.default.removeItem(at:temp) }
             try Task.checkCancellation()
             let status = (response as? HTTPURLResponse)?.statusCode
+            if let status, [429, 500, 502, 503, 504].contains(status) { throw URLError(.networkConnectionLost) }
             if status == 401 && attempt == 0 { continue }
+            if status == 401 { throw URLError(.userAuthenticationRequired) }
             try require(status != 404, "Drive could not find this file. Refresh the catalog or choose another version.")
             try require(status == 200, "Drive download failed. Check your account and connection, then retry.")
             try FileManager.default.copyItem(at:temp,to:url)
@@ -143,6 +182,10 @@ actor Drive: RecoverySource {
         throw URLError(.userAuthenticationRequired)
     }
     func upload(_ url: URL,name: String,key: String,parent: String) async throws -> String {
+        try await upload(url, name: name, key: key, parent: parent, acknowledged: { _ in })
+    }
+    func upload(_ url: URL, name: String, key: String, parent: String,
+                acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String {
         guard let account = uploadAccount else { throw ArchiveFailure.reason("Verify the Drive account before uploading.") }
         _ = try itemURL(parent)
         let existing = try await list(query:"'me' in owners and '\(parent)' in parents and appProperties has { key='offloadKey' and value='\(key)' }")
@@ -198,7 +241,8 @@ actor Drive: RecoverySource {
                     let range = http.value(forHTTPHeaderField:"Range")
                     let end = range?.split(separator:"-").last.flatMap { Int($0) } ?? -1
                     try require(end >= -1 && end < size && (probe || end+1 > offset),"Drive acknowledged an invalid byte range.")
-                    offset = end+1; probe = false; retries = 0
+                    offset = end+1; probe = false
+                    acknowledged(Int64(offset))
                 default: throw URLError(.networkConnectionLost)
                 }
             } catch let error as URLError where retries < 4 && error.code != .cancelled {

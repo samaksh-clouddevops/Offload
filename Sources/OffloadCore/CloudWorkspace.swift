@@ -38,25 +38,87 @@ public actor CloudWorkspace {
         guard let account = try GoogleLogin.cachedAccount() else { return nil }
         return try catalog(for: account).snapshot()
     }
-    public func archive(_ url: URL) async throws {
+    public func review(_ urls: [URL], under scope: URL? = nil,
+                       inspection: @escaping @Sendable (InspectionProgress) -> Void = { _ in }) async throws -> BackupBatch {
         try begin(); defer { busy = false }
         let catalog = try await verifiedCatalog()
-        let access = url.startAccessingSecurityScopedResource()
+        let access = scope?.startAccessingSecurityScopedResource() == true
+        defer { if access { scope?.stopAccessingSecurityScopedResource() } }
+        return try ArchiveEngine(service: drive, inspection: inspection).review(urls, account: catalog.account, protected: catalog.support)
+    }
+
+    public func scheduledInput(_ rule: BackupSchedule, account: String, previous: BackupInput?,
+                               inspection: @escaping @Sendable (InspectionProgress) -> Void = { _ in }) async throws -> BackupInput? {
+        try begin(); defer { busy = false }
+        let catalog = try await verifiedCatalog()
+        try require(catalog.account.key == account && !rule.paused, "Check the schedule and connected account.")
+        BackupPolicy.reconcileOutputs()
+        return try await ArchiveEngine(service: drive, inspection: inspection).scheduledInput(rule, protected: catalog.support, previous: previous)
+    }
+
+    public func archive(_ job: Transfer, previous: UUID?, progress: @escaping @Sendable (TransferUpdate) -> Void) async throws -> UUID {
+        try begin(); defer { busy = false }
+        let catalog = try await verifiedCatalog()
+        guard let input = job.input, catalog.account.key == job.account else {
+            throw ArchiveFailure.reason("Select the source again for this account.")
+        }
+        let url = try input.grant.resolve()
+        let access = try input.grant.start(url)
         defer { if access { url.stopAccessingSecurityScopedResource() } }
+        if job.schedule != nil { BackupPolicy.reconcileOutputs() }
+        try BackupPolicy.check(url, protected: catalog.support, automatic: job.schedule != nil)
+        let engine = ArchiveEngine(service: drive) { report in
+            progress(TransferUpdate(.verifying, job.bytes, "Inspecting \(report.name) · \(report.files) files · \(Int(report.seconds))s"))
+        }
+        let inventory = try engine.inventory(url)
+        try input.validate(inventory)
+        // A crash can occur after publishing a manifest but before finishing the queue entry.
+        let snapshot = try catalog.snapshot()
+        for id in [job.id, previous].compactMap({ $0 }) {
+            guard let item = snapshot.versions.first(where: { $0.id == id && $0.series == job.series }) else { continue }
+            let manifest = try catalog.manifest(for: item)
+            progress(TransferUpdate(.verifying, 0, "Checking existing version"))
+            if manifest.name == url.lastPathComponent, try await engine.reusable(manifest, inventory: inventory, catalog: catalog) {
+                try input.validate(engine.inventory(url))
+                return id
+            }
+            try require(id != job.id, "An incomplete version already exists. Review a new backup.")
+        }
+        if let available = catalog.account.available, job.bytes == 0 {
+            try require(input.bytes <= available, "Not enough Google storage. Free space and retry.")
+        }
         let root = try await drive.folder(tag:"root",name:"Offload",parent:nil)
         let manifests = try await drive.folder(tag:"recovery",name:"_Recovery_Manifests_",parent:root)
-        let dir = catalog.directory
-        let pending = dir.appendingPathComponent("pending.plist")
-        var jobs = FileManager.default.fileExists(atPath:pending.path) ? try PropertyListDecoder().decode([String:UUID].self,from:Data(contentsOf:pending)) : [:]
-        let key = root+"|"+url.path
-        let operation = jobs[key] ?? UUID()
-        jobs[key] = operation
-        try PropertyListEncoder().encode(jobs).write(to:pending,options:.atomic)
-        let parent = try await drive.folder(tag:operation.uuidString,name:url.lastPathComponent,parent:root)
-        _ = try await ArchiveEngine(service:drive).archive(url,operation:operation,parent:parent,manifestParent:manifests,catalog:dir)
-        jobs.removeValue(forKey:key)
-        try PropertyListEncoder().encode(jobs).write(to:pending,options:.atomic)
+        let parent = try await drive.folder(tag:job.id.uuidString,name:url.lastPathComponent,parent:root)
+        let result = try await engine.archive(url, operation: job.id, parent: parent, manifestParent: manifests,
+                                              catalog: catalog.directory, reviewed: input, date: job.created,
+                                              series: job.series, progress: progress)
+        return result.id
     }
+    public func check(_ item: BackupSummary, source: BackupGrant?, verifyDrive: Bool,
+                      inspection: @escaping @Sendable (InspectionProgress) -> Void = { _ in }) async throws -> BackupCheck {
+        try begin(); defer { busy = false }
+        let catalog = try localCatalog(for: item)
+        var remote: Date?
+        if verifyDrive {
+            let online = try await verifiedCatalog()
+            try require(online.account.key == item.accountKey, "Google account changed.")
+        }
+        do {
+            if verifyDrive {
+                do {
+                    try await catalog.verifyRemote(catalog.manifest(for: item), using: ArchiveEngine(service: drive))
+                    remote = Date()
+                } catch let error as URLError where error.code == .fileDoesNotExist {
+                    // Preserve local availability separately from missing Drive receipts.
+                }
+            }
+            return try catalog.inspect(item, grant: source, remote: remote, inspection: inspection)
+        } catch is CancellationError { throw CancellationError() }
+        catch let error as URLError { throw error }
+        catch { throw BackupItemFailure(error) }
+    }
+
     public func recover() async throws -> Int {
         try begin(); defer { busy = false }
         let catalog = try await verifiedCatalog()
@@ -94,10 +156,36 @@ public actor CloudWorkspace {
         let catalog: RecoveryCatalog
         if plan.result == .identical { catalog = try localCatalog(for: item) }
         else { catalog = try await verifiedCatalog() }
-        return try await ArchiveEngine(service: drive).save(item, using: plan, catalog: catalog, progress: progress)
+        try require(catalog.account.key == item.accountKey, "Google account changed.")
+        let reservation = plan.result == .identical ? nil : BackupPolicy.beginOutput(plan.target)
+        var installed = false
+        defer { if let reservation { BackupPolicy.endOutput(reservation, installed: installed) } }
+        let result = try await ArchiveEngine(service: drive).save(item, using: plan, catalog: catalog, progress: progress)
+        installed = true
+        return result
+    }
+    public func outputConflicts(_ rule: BackupSchedule, account: String, forget: String? = nil) throws -> [String] {
+        try begin(); defer { busy = false }
+        try require(try GoogleLogin.cachedAccount()?.key == account, "Google account changed.")
+        let root = try rule.grant.resolve()
+        let access = try rule.grant.start(root)
+        defer { if access { root.stopAccessingSecurityScopedResource() } }
+        BackupPolicy.reconcileOutputs()
+        if let forget { try BackupPolicy.forgetMissing(forget, under: root) }
+        return BackupPolicy.conflicts(root)
+    }
+
+    public func repairLocation(_ entry: Transfer, for item: BackupSummary, selected: URL?) throws -> LocalSave {
+        try begin(); defer { busy = false }
+        let catalog = try localCatalog(for: item)
+        return try catalog.repair(entry, for: item, selected: selected)
     }
     public func repairLocation(_ save: LocalSave) throws -> LocalSave {
         try begin(); defer { busy = false }
         return try save.repaired(in: localCatalog(for: save.item))
     }
+}
+
+extension RecoveryCatalog {
+    var support: URL { directory.deletingLastPathComponent().deletingLastPathComponent() }
 }

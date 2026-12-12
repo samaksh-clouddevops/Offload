@@ -48,6 +48,28 @@ public struct LocalSave: Sendable {
     }
 }
 
+extension RecoveryCatalog {
+    // A repair may only adopt the exact, verified target. Never run the download branch.
+    func repair(_ entry: Transfer, for item: BackupSummary, selected: URL? = nil) throws -> LocalSave {
+        try require(entry.account == account.key && entry.version == item.id && entry.needsRepair,
+                    "Choose a pending repair for this backup.")
+        let destination: RestoreDestination
+        if let selected {
+            try require(selected.path == entry.target, "Select the original saved copy.")
+            destination = RestoreDestination(selected: selected.deletingLastPathComponent(),
+                                             savedName: selected.lastPathComponent)
+        } else if let remembered = try entry.retryDestination() { destination = remembered }
+        else { throw ArchiveFailure.reason("Select the saved copy to renew access.") }
+        let plan = try RestorePlan(manifest(for: item), into: destination, mode: .saveLocally)
+        try require(plan.result == .identical && plan.target.path == entry.target,
+                    "The saved copy is missing or changed. Review it before saving again.")
+        let access = try destination.start()
+        defer { if access { destination.folder.stopAccessingSecurityScopedResource() } }
+        try Task.checkCancellation()
+        return LocalSave(item: item, plan: plan, url: plan.target, catalog: self)
+    }
+}
+
 extension ArchiveEngine {
     func save(_ item: BackupSummary, using plan: RestorePlan, catalog: RecoveryCatalog,
               progress: @escaping @Sendable (RestoreProgress) -> Void = { _ in }) async throws -> LocalSave {

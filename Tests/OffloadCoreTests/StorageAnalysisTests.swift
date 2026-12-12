@@ -2,6 +2,67 @@ import Testing
 import Foundation
 @testable import OffloadCore
 
+@Test func verifiedReviewDeduplicatesCoverageAndExcludesUnsafeSavings() throws {
+    let now = Date(), a = UUID(), b = UUID()
+    let entries = ["track", "linked", "project", "pinned"].map { name in
+        Entry(url: URL(fileURLWithPath: "/Mix/" + name), size: 5, allocated: 4096, modified: now,
+              created: nil, accessed: nil, category: "Audio", type: "", project: name == "project" ? "mix" : nil, identity: name)
+    }
+    let files = Dictionary(uniqueKeysWithValues: entries.map {
+        ($0.id, CheckedFile(identity: $0.identity, bytes: 5, allocated: 4096, links: $0.identity == "linked" ? 2 : 1, modified: now))
+    })
+    let folder = BackupCheck(version: a, path: "/Mix", local: .identical, remoteVerified: now, checked: now, files: files)
+    let pin = BackupCheck(version: b, path: "/Mix/pinned", local: .identical, remoteVerified: now, checked: now,
+                          files: files.filter { $0.key == "/Mix/pinned" })
+    let snapshot = Snapshot(entries: entries, skipped: 0, date: now)
+    let checks = [a: folder, b: pin]
+    let report = try BackupStorageReview(snapshot: snapshot, checks: checks, pins: [b], now: now)
+    #expect(report.logical == 20 && report.count == 4)
+    #expect(report.estimated == 4096 && report.projects == ["mix"])
+    let expired = try BackupStorageReview(snapshot: snapshot, checks: checks, pins: [], now: now.addingTimeInterval(901))
+    #expect(expired.logical == 0 && expired.estimated == 0)
+    let unknown = BackupCheck(version: a, path: "/Mix", local: .unavailable, remoteVerified: now, checked: now, files: files)
+    #expect(unknown.status(at: now) == .unknown)
+    #expect(try BackupStorageReview(snapshot: snapshot, checks: [a: unknown], pins: [], now: now).estimated == 0)
+}
+
+@Test func localChecksDoNotRenewOrBorrowDriveVerification() {
+    let origin = Date(), id = UUID()
+    func local(_ version: UUID, seconds: TimeInterval) -> BackupCheck {
+        BackupCheck(version: version, path: "/Mix", local: .identical, remoteVerified: nil,
+                    checked: origin.addingTimeInterval(seconds), files: [:])
+    }
+    let prior = BackupCheck(version: id, path: "/Mix", local: .missing, remoteVerified: origin,
+                            checked: origin, files: [:])
+    let refreshed = local(id, seconds: 300).retainingRemote(from: prior)
+    #expect(refreshed.remoteVerified == origin)
+    #expect(refreshed.status(at: origin.addingTimeInterval(899)) == .backed)
+    #expect(refreshed.status(at: origin.addingTimeInterval(900)) == .unknown)
+    #expect(local(id, seconds: 900).retainingRemote(from: refreshed).remoteVerified == nil)
+    #expect(local(UUID(), seconds: 300).retainingRemote(from: prior).remoteVerified == nil)
+    #expect(local(id, seconds: -1).retainingRemote(from: prior).remoteVerified == nil)
+}
+
+@Test func newerOrTiedInconclusiveChecksOverrideOverlappingCoverage() throws {
+    let now = Date(), folder = UUID(), single = UUID()
+    let entry = Entry(url: URL(fileURLWithPath: "/Mix/track"), size: 3, allocated: 4096, modified: now,
+                      created: nil, accessed: nil, category: "Audio", type: "", project: nil, identity: "track")
+    let file = CheckedFile(identity: entry.identity, bytes: 3, allocated: 4096, links: 1, modified: now)
+    let snapshot = Snapshot(entries: [entry], skipped: 0, date: now)
+    for (covered, uncertain) in [("/Mix", entry.id), (entry.id, "/Mix"), (entry.id, entry.id)] {
+        let valid = BackupCheck(version: folder, path: covered, local: .identical, remoteVerified: now,
+                                checked: now, files: [entry.id: file])
+        for delta in [-1.0, 0, 1] {
+            let other = BackupCheck(version: single, path: uncertain, local: .unavailable, remoteVerified: nil,
+                                    checked: now.addingTimeInterval(delta), files: [:])
+            let report = try BackupStorageReview(snapshot: snapshot, checks: [folder: valid, single: other],
+                                                 pins: [], now: now.addingTimeInterval(2))
+            #expect(report.estimated == (delta < 0 ? 4096 : 0))
+            #expect(report.logical == (delta < 0 ? 3 : 0))
+        }
+    }
+}
+
 @Test func disjointFoldersAndTemporaryReview() throws {
     let root = URL(fileURLWithPath: "/Workspace", isDirectory: true)
     let now = Date(timeIntervalSince1970: 1_800_000_000)

@@ -14,6 +14,12 @@ struct SaveReviewRequest: Identifiable {
         if case .saveAs(let name)? = plan?.mode { customName = name }
         else { customName = nil }
     }
+
+    init(_ item: BackupSummary, interrupted job: Transfer) {
+        self.item = item
+        destination = try? job.retryDestination()
+        customName = job.export ? (job.target as NSString).lastPathComponent : nil
+    }
 }
 
 struct RestoreReview: View {

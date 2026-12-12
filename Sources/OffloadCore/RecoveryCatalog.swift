@@ -5,6 +5,9 @@ protocol RecoverySource: ArchiveService {
 }
 
 public struct BackupCatalog: Sendable {
+    public let accountKey: String
+    public let available: Int64?
+    let directory: URL
     public let accountLabel: String
     public let versions: [BackupSummary]
     public let unreadable: Int
@@ -31,6 +34,26 @@ struct RecoveryCatalog {
 
     private func file(_ id: UUID) -> URL { directory.appendingPathComponent("\(id).json") }
 
+    static func recordRemote(_ remote: String, for id: UUID, in directory: URL) throws {
+        try Data(remote.utf8).write(to: directory.appendingPathComponent("remote-\(id).txt"), options: .atomic)
+    }
+
+    func verifyRemote(_ manifest: RecoveryManifest, using engine: ArchiveEngine) async throws {
+        let receipt = directory.appendingPathComponent("remote-\(manifest.id).txt")
+        guard try RestoreFolder.info(receipt) != nil else { throw URLError(.fileDoesNotExist) }
+        let remote = try String(contentsOf: receipt, encoding: .utf8)
+        let local = file(manifest.id)
+        let data = try Data(contentsOf: local)
+        try require(try JSONDecoder().decode(RecoveryManifest.self, from: data) == manifest, "Backup record changed.")
+        try await engine.verify(remote, size: Int64(data.count), digest: checksum(local))
+        for member in manifest.members {
+            try Task.checkCancellation()
+            if let id = member.remote, let digest = member.digest {
+                try await engine.verify(id, size: member.size, digest: digest)
+            }
+        }
+    }
+
     func locationFile(for item: BackupSummary) throws -> URL {
         try require(item.accountKey == account.key, "This backup belongs to another Google account.")
         return directory.appendingPathComponent("location-\(item.id.uuidString).plist")
@@ -56,14 +79,18 @@ struct RecoveryCatalog {
         for url in files where url.pathExtension == "json" {
             guard let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent),
                   url.lastPathComponent == file(id).lastPathComponent,
-                  let summary = try? read(id).summary(for: account) else {
+                  var summary = try? read(id).summary(for: account) else {
                 unreadable += 1
                 continue
+            }
+            if let path = try? String(contentsOf: directory.appendingPathComponent("origin-\(id).txt"), encoding: .utf8) {
+                summary.originalParent = path
             }
             versions.append(summary)
         }
         let refresh = try? PropertyListDecoder().decode(Refresh.self, from: Data(contentsOf: refreshFile))
-        return BackupCatalog(accountLabel: account.label, versions: versions.sorted { $0.archived > $1.archived },
+        return BackupCatalog(accountKey: account.key, available: account.available, directory: directory,
+                             accountLabel: account.label, versions: versions.sorted { $0.archived > $1.archived },
                              unreadable: unreadable, lastRefresh: refresh?.completed)
     }
 
@@ -89,10 +116,9 @@ struct RecoveryCatalog {
                       (try? manifest.summary(for: account)) != nil else { skipped += 1; continue }
                 let destination = file(manifest.id)
                 if FileManager.default.fileExists(atPath: destination.path) {
-                    if (try? read(manifest.id)) != manifest { skipped += 1 }
-                    continue
-                }
-                try data.write(to: destination, options: .withoutOverwriting)
+                    if (try? read(manifest.id)) != manifest { skipped += 1; continue }
+                } else { try data.write(to: destination, options: .withoutOverwriting) }
+                try Self.recordRemote(id, for: manifest.id, in: directory)
             }
         }
         try Task.checkCancellation()

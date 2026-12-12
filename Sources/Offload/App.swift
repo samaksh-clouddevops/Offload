@@ -6,8 +6,9 @@ import OffloadCore
 func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount:n,countStyle:.file) }
 enum SectionName: String, CaseIterable, Identifiable {
     case overview = "Overview", analysis = "Smart Storage", explorer = "Storage Explorer", projects = "Music Projects", media = "Media Library", review = "Installer Review", duplicates = "Duplicates", cloud = "Cloud Archive"
+    case transfers = "Transfers"
     var id: Self { self }
-    var icon: String { switch self { case .overview: "chart.bar"; case .analysis: "chart.bar.xaxis"; case .explorer: "internaldrive"; case .projects: "pianokeys"; case .media: "photo.on.rectangle"; case .review: "shippingbox"; case .duplicates: "square.on.square"; case .cloud: "icloud" } }
+    var icon: String { switch self { case .overview: "chart.bar"; case .analysis: "chart.bar.xaxis"; case .explorer: "internaldrive"; case .projects: "pianokeys"; case .media: "photo.on.rectangle"; case .review: "shippingbox"; case .duplicates: "square.on.square"; case .cloud: "icloud"; case .transfers: "arrow.up.arrow.down" } }
 }
 struct OffloadApp: App {
     var body: some Scene { WindowGroup("Offload") { Workspace() }.defaultSize(width:1040,height:680) }
@@ -26,6 +27,9 @@ struct Workspace: View {
     @State private var category = ""
     @State private var ordering = "Largest first"
     @State private var reviewOnly = false
+    @State private var selected: Set<String> = []
+    @State private var upload: BackupSelection?
+    private let library = CloudLibrary.shared
     private func database() throws -> Index {
         let dir = try FileManager.default.url(for:.applicationSupportDirectory,in:.userDomainMask,appropriateFor:nil,create:true).appendingPathComponent("Offload")
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
@@ -47,17 +51,21 @@ struct Workspace: View {
         NavigationSplitView {
             List(selection:$page) {
                 Section("Workspace") {
-                    ForEach(SectionName.allCases.filter { $0 != .cloud }) { item in
+                    ForEach(SectionName.allCases.filter { $0 != .cloud && $0 != .transfers }) { item in
                         Label(item.rawValue,systemImage:item.icon).tag(item)
                     }
                 }
-                Section("Cloud") { Label(SectionName.cloud.rawValue,systemImage:"icloud").tag(SectionName.cloud) }
+                Section("Cloud") {
+                    Label(SectionName.cloud.rawValue,systemImage:"icloud").tag(SectionName.cloud)
+                    Label(SectionName.transfers.rawValue,systemImage:SectionName.transfers.icon).tag(SectionName.transfers)
+                }
             }.listStyle(.sidebar).navigationSplitViewColumnWidth(min:176,ideal:200)
             .navigationTitle("Offload")
         } detail: {
             VStack(alignment:.leading,spacing:16) {
                 Text(page?.rawValue ?? "Overview").font(.largeTitle.bold())
                 if page == .cloud { CloudView() }
+                else if page == .transfers { TransfersView() }
                 else if page == .analysis {
                     StorageDashboard(root: root, snapshot: snapshot, survey: $survey).id(snapshot?.date)
                 } else if let snapshot {
@@ -104,7 +112,19 @@ struct Workspace: View {
                         if page == .projects {
                             let groups = Dictionary(grouping:visible) { $0.project ?? "" }
                             List(groups.keys.sorted(),id: \.self) { key in DisclosureGroup(URL(fileURLWithPath:key).lastPathComponent+" · "+String(groups[key]?.count ?? 0)+" files") { ForEach(groups[key] ?? []) { row($0) } } }
-                        } else { List(visible) { row($0) } }
+                        } else {
+                            if page == .explorer {
+                                HStack {
+                                    Button("Save to Google Drive…") {
+                                        upload = BackupSelection(urls: visible.filter { selected.contains($0.id) }.map(\.url), scope: root)
+                                    }.disabled(selected.isEmpty || library.job != nil)
+                                    Button("Choose Files or Folders…") { upload = BackupSelection.choose() }
+                                    Button("Check Backups") { library.verify(library.catalog?.versions ?? []) }
+                                        .disabled(library.catalog == nil || library.job != nil)
+                                }
+                            }
+                            List(visible, selection: $selected) { row($0).tag($0.id) }
+                        }
                     }
                 } else {
                     ScanPanel(scanning:worker != nil,progress:message) {
@@ -114,7 +134,10 @@ struct Workspace: View {
                 Spacer()
                 if !message.isEmpty && (snapshot != nil || worker == nil || page == .cloud) { Text(message).foregroundStyle(.secondary).accessibilityLabel(message) }
             }.padding(24).quickLookPreview($preview)
-        }.toolbar {
+        }.sheet(item: $upload) { BackupReview(selection: $0) }
+        .onChange(of: page) { selected.removeAll() }
+        .onChange(of: query) { selected.removeAll() }
+        .onAppear { library.open() }.toolbar {
             Button("Scan This Mac",systemImage:"internaldrive",action:scanMac).disabled(worker != nil || hashing)
             Button("Choose Folder",systemImage:"folder.badge.plus",action:choose).disabled(worker != nil || hashing)
             if let worker { Button("Cancel scan") { worker.cancel() } }
@@ -135,7 +158,28 @@ struct Workspace: View {
     }
     func row(_ e: Entry) -> some View {
         HStack { VStack(alignment:.leading) { Text(e.url.lastPathComponent).fontWeight(.medium); Text(e.url.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary); Text(e.advice).font(.caption); Text("Last accessed: "+(e.accessed?.formatted() ?? "Unknown")).font(.caption).foregroundStyle(.secondary) }; Spacer(); Text(bytes(e.size)).monospacedDigit() }
-        .contextMenu { Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([e.url]) }; Button("Quick Look") { preview = e.url } }
+        .overlay(alignment: .bottomTrailing) {
+            if page == .explorer {
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    Text(library.label(e, at: context.date)).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .contextMenu {
+            Button("Save to Google Drive…") {
+                let urls = selected.contains(e.id) ? visible.filter { selected.contains($0.id) }.map(\.url) : [e.url]
+                upload = BackupSelection(urls: urls, scope: root)
+            }
+            Button("Back Up Containing Folder…") { upload = BackupSelection(urls: [e.url.deletingLastPathComponent()], scope: root) }
+            if let transfer = library.associated(e), let version = library.item(transfer.version) {
+                Button("Check Backup Contents") { library.verify([version]) }.disabled(library.job != nil)
+                Button(library.pins.contains(version.id) ? "Unpin \(version.name)" : "Keep \(version.name) on This Mac") {
+                    library.togglePin(version)
+                }.disabled(library.job != nil)
+            }
+            Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([e.url]) }
+            Button("Quick Look") { preview = e.url }
+        }
     }
     func scanMac() {
         let disk = URL(fileURLWithPath:"/",isDirectory:true)
@@ -148,7 +192,7 @@ struct Workspace: View {
     }
     func scan(_ url: URL) {
         guard worker == nil else { return }
-        duplicates = []; message = "Scanning…"
+        selected.removeAll(); duplicates = []; message = "Scanning…"
         let task = Task.detached(priority:.utility) {
             let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
             return try Scanner.scan(url) { count in Task { @MainActor in message = "Scanned \(count) files…" } }

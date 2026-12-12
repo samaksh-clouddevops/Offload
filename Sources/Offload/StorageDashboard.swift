@@ -10,6 +10,8 @@ struct StorageDashboard: View {
     @State private var scanning = false
     @State private var failure: String?
     @State private var tab = Tab.folders
+    @State private var upload: BackupSelection?
+    private let library = CloudLibrary.shared
 
     private enum Tab: String, CaseIterable {
         case folders = "Folders", apps = "Apps & caches", review = "Review"
@@ -36,6 +38,7 @@ struct StorageDashboard: View {
             Text("Read-only • Bars compare logical sizes with the largest item in each list.")
                 .font(.caption).foregroundStyle(.secondary)
         }
+        .sheet(item: $upload) { BackupReview(selection: $0) }
         .task(id: folder) {
             breakdown = nil
             guard let snapshot, let folder else { return }
@@ -95,6 +98,9 @@ struct StorageDashboard: View {
     }
 
     @ViewBuilder private var recommendations: some View {
+        if let snapshot {
+            BackupReviewPanel(snapshot: snapshot)
+        }
         if let survey {
             Text("Potential cache savings: \(bytes(survey.estimatedBytes))").font(.title2.bold())
             Text("Allocated bytes in known package caches with one link. APFS sharing can reduce actual savings. Nothing is deleted.")
@@ -119,6 +125,8 @@ struct StorageDashboard: View {
                     HStack {
                         if item.kind == .folder {
                             Button("Open breakdown") { trail.append(item.url) }
+                            Button("Back Up…") { upload = BackupSelection(urls: [item.url], scope: root) }
+                                .disabled(library.job != nil)
                         }
                         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
                     }
@@ -135,6 +143,57 @@ struct StorageDashboard: View {
                         .tint(item.estimatedBytes > 0 ? Color.teal : Color.accentColor).accessibilityHidden(true)
                 }.contentShape(Rectangle())
             }.padding(10).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+}
+
+private struct BackupReviewPanel: View {
+    let snapshot: Snapshot
+    private let library = CloudLibrary.shared
+    @State private var report: BackupStorageReview?
+    @State private var issue = ""
+
+    private struct Revision: Equatable {
+        let account: String?
+        let checks: [UUID: Date]
+        let pins: Set<UUID>
+    }
+
+    var body: some View {
+        let revision = Revision(account: library.catalog?.accountKey, checks: library.checks.mapValues(\.checked), pins: library.pins)
+        GroupBox("Google Drive · File contents") {
+            VStack(alignment: .leading, spacing: 8) {
+                Button("Check Backup Contents") { library.verify(library.catalog?.versions ?? []) }
+                    .disabled(library.job != nil || library.catalog?.versions.isEmpty != false)
+                Text("Reads local files and verifies Drive receipts. Checks expire after 15 minutes. Rescan after edits.")
+                if library.unreadableHistory {
+                    Text("Estimates are hidden until pin history is recovered in Transfers.").foregroundStyle(.orange)
+                } else if let report {
+                    Text("\(report.count) indexed files verified · \(bytes(report.logical)) logical").font(.headline)
+                    Text("Estimated local allocation for review: \(bytes(report.estimated))")
+                    Text("Pinned files, hard links, unverified content and projects are excluded from this estimate. Shared APFS blocks can reduce actual savings.")
+                    Text("\(report.projects.count) projects with verified files · External samples, plugins and licenses: unknown. File checks do not verify project dependencies.")
+                }
+                if !issue.isEmpty { Text(issue).foregroundStyle(.orange) }
+                if !library.status.isEmpty { Text(library.status).foregroundStyle(.secondary) }
+                if let job = library.job {
+                    Button("Cancel Current Operation") { job.cancel() }.disabled(job.isCancelled)
+                }
+            }.font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(6)
+        }.task(id: revision) {
+            report = nil; issue = ""
+            let checks = library.checks, pins = library.pins
+            do {
+                while !Task.isCancelled {
+                    let task = Task.detached(priority: .utility) {
+                        try BackupStorageReview(snapshot: snapshot, checks: checks, pins: pins)
+                    }
+                    let next = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+                    try Task.checkCancellation()
+                    report = next
+                    try await Task.sleep(for: .seconds(30))
+                }
+            } catch { if !Task.isCancelled { issue = error.localizedDescription } }
         }
     }
 }

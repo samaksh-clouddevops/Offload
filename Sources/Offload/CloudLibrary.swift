@@ -1,0 +1,461 @@
+import SwiftUI
+import OffloadCore
+
+// One owner across windows, independent of the currently visible sidebar page.
+@MainActor @Observable final class CloudLibrary {
+    static let shared = CloudLibrary()
+    let cloud = CloudWorkspace.shared
+    private var opened = false
+    private(set) var signedIn = false
+    private(set) var catalog: BackupCatalog?
+    private(set) var job: Task<Void, Never>?
+    private(set) var progress: RestoreProgress?
+    private(set) var saved: LocalSave?
+    private(set) var retry: SaveReviewRequest?
+    private(set) var status = ""
+    private(set) var stale = true
+    private(set) var book: TransferBook?
+    private(set) var unreadableHistory = false
+    private(set) var unsavedHistory = false
+    var historyWarning: String? {
+        if unreadableHistory { return "Transfer history is unreadable. Automatic work is off. Save Locally is available without transfer history. See Transfers to recover." }
+        if unsavedHistory { return "Transfer history was not saved. The queue is stopped. Check free space and retry saving in Transfers before quitting." }
+        return nil
+    }
+    private var inspectionID: UUID?
+    private(set) var checks: [UUID: BackupCheck] = [:]
+    private var plans: [UUID: RestorePlan] = [:]
+    private var lastWrite = Date.distantPast
+    private var lastPinCheck = Date.distantPast
+    private var active: UUID?
+    private var stopping: TransferState?
+    var transfers: [Transfer] { book?.jobs ?? [] }
+    var rules: [BackupSchedule] { book?.schedules ?? [] }
+    var pins: Set<UUID> { book?.pins ?? [] }
+
+    func open() {
+        guard !opened else { return }
+        opened = true
+        Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                guard let self else { return }
+                self.tick()
+            }
+        }
+        run("Reading saved backups…") {
+            try await self.reload()
+            guard self.signedIn else { return }
+            try await self.reconcileDownloads()
+            try await self.checkPins()
+            try await self.refresh()
+        }
+    }
+
+    private func reload() async throws {
+        signedIn = try await cloud.connected()
+        let next = signedIn ? try await cloud.cachedCatalog() : nil
+        if catalog?.accountKey != next?.accountKey || next == nil {
+            book = nil; checks = [:]; plans = [:]; saved = nil; retry = nil; stale = true
+            unsavedHistory = false; unreadableHistory = false
+            do { book = try next?.loadTransfers() }
+            catch { unreadableHistory = true }
+        }
+        catalog = next
+    }
+
+    func recoverHistory(reset: Bool) {
+        guard job == nil, let catalog, unreadableHistory else { return }
+        do {
+            book = try reset ? catalog.recoverTransfers() : catalog.loadTransfers()
+            unreadableHistory = false
+            status = "Transfer history ready."
+            tick()
+        } catch { status = "Could not read or preserve transfer history. Check disk space and permissions." }
+    }
+
+    private func persistOutcome() {
+        guard let catalog, let book else { return }
+        do {
+            try catalog.persist(book)
+            unsavedHistory = false
+        } catch { unsavedHistory = true }
+    }
+
+    func retryHistoryWrite() {
+        guard job == nil, unsavedHistory else { return }
+        persistOutcome()
+        if !unsavedHistory { status = "Transfer history saved."; tick() }
+    }
+
+    func compactHistory() {
+        guard job == nil else { return }
+        do {
+            let before = transfers.count
+            try change { $0.compactHistory() }
+            status = "Removed \(before - transfers.count) redundant history entries. Backups and files are unchanged."
+        } catch { status = error.localizedDescription }
+    }
+
+    private func change(_ edit: (inout TransferBook) throws -> Void) throws {
+        if let historyWarning { throw ArchiveFailureUI.history(historyWarning) }
+        guard let catalog, var next = book, next.account == catalog.accountKey else {
+            throw ArchiveFailureUI.noAccount
+        }
+        try edit(&next)
+        try catalog.persist(next)
+        book = next
+    }
+
+    func refresh() async throws {
+        status = "Refreshing Google Drive backups…"
+        stale = true; checks = checks.filter { $0.value.remoteVerified == nil }
+        let skipped = try await cloud.recover()
+        // First sign-in loads a new account and resets its state before we mark it fresh.
+        try await reload()
+        stale = skipped > 0
+        status = skipped == 0 ? "Catalog refreshed." : "Skipped \(skipped) invalid or conflicting Drive records."
+    }
+
+    func run(_ label: String, keeping result: LocalSave? = nil, operation: @escaping @MainActor () async throws -> Void) {
+        guard job == nil else { return }
+        if let result { saved = result }
+        else if saved?.needsRepair != true { saved = nil }
+        retry = nil; status = label
+        job = Task {
+            do {
+                try await operation()
+                if status == label { status = "" }
+            } catch {
+                if error is URLError { stale = true; checks = [:] }
+                status = Task.isCancelled || error is CancellationError ? "Cancelled." : error.localizedDescription
+            }
+            self.inspectionID = nil
+            do { try await reload() }
+            catch { catalog = nil; book = nil; checks = [:]; saved = nil; retry = nil; stale = true; status = error.localizedDescription }
+            job = nil
+            pump()
+        }
+    }
+
+    func enqueue(_ batch: BackupBatch, minutes: Int?) throws {
+        guard batch.account == catalog?.accountKey else { throw ArchiveFailureUI.noAccount }
+        try change { book in
+            for item in batch.items {
+                if let minutes {
+                    guard !book.schedules.contains(where: { $0.grant.identity == item.grant.identity }) else {
+                        throw ArchiveFailureUI.enrolled
+                    }
+                    book.schedules.append(try BackupSchedule(item, minutes: minutes))
+                } else { book.enqueue(item) }
+            }
+        }
+        tick()
+    }
+
+    func save(_ item: BackupSummary, using plan: RestorePlan) {
+        let entry = Transfer(item, plan: plan)
+        if unreadableHistory, catalog?.accountKey == entry.account {
+            // Do not replace a damaged journal just to recover a verified local copy.
+            run("Saving without transfer history…") {
+                self.active = entry.id; self.plans[entry.id] = plan
+                defer { self.active = nil; self.plans[entry.id] = nil; self.progress = nil }
+                _ = try await self.perform(entry)
+                self.checks[item.id] = nil
+            }
+            return
+        }
+        do {
+            try change { book in
+                guard book.account == entry.account else { throw ArchiveFailureUI.noAccount }
+                for i in book.jobs.indices where book.jobs[i].state == .waiting && !book.jobs[i].upload &&
+                    book.jobs[i].version == item.id && book.jobs[i].target == entry.target {
+                    book.jobs[i].state = .cancelled; book.jobs[i].detail = "Replaced by a fresh review"
+                }
+                book.jobs.append(entry)
+            }
+            plans[entry.id] = plan
+            pump()
+        } catch { status = error.localizedDescription }
+    }
+
+    func control(_ entry: Transfer, _ state: TransferState) {
+        guard entry.account == book?.account else { return }
+        if entry.id == active {
+            stopping = state; job?.cancel(); return
+        }
+        if state == .paused || state == .cancelled {
+            guard let i = transfers.firstIndex(where: { $0.id == entry.id && $0.state != .complete }) else { return }
+            book?.jobs[i].state = state
+            book?.jobs[i].detail = ""
+            if state == .cancelled { plans[entry.id] = nil }
+            persistOutcome()
+            pump()
+            return
+        }
+        do {
+            try change { book in
+                guard let i = book.jobs.firstIndex(where: { $0.id == entry.id }), book.jobs[i].state != .complete else { return }
+                book.jobs[i].state = state; book.jobs[i].detail = ""
+            }
+            pump()
+        } catch { status = error.localizedDescription }
+    }
+
+    private func pump() {
+        guard job == nil, historyWarning == nil, let entry = transfers.first(where: { $0.state == .queued }) else { return }
+        do {
+            try change { book in
+                guard let i = book.jobs.firstIndex(where: { $0.id == entry.id }) else { return }
+                book.jobs[i].state = .running; book.jobs[i].detail = "Checking…"
+            }
+        } catch { status = error.localizedDescription; return }
+        active = entry.id; stopping = nil
+        run(entry.upload ? "Checking backup…" : "Preparing local copy…") {
+            defer { self.active = nil; self.progress = nil; self.plans[entry.id] = nil }
+            let version: UUID
+            do { version = try await self.perform(entry) }
+            catch {
+                let state: TransferState = Task.isCancelled ? (self.stopping ?? .cancelled) : (entry.upload ? .failed : .waiting)
+                if !entry.upload, let plan = self.plans[entry.id], let item = self.item(entry.version) {
+                    self.retry = SaveReviewRequest(item, retrying: plan)
+                }
+                let reason = error is URLError ? "Drive unavailable. Check the connection and retry." : error.localizedDescription
+                let detail = state == .failed || state == .waiting ? reason : state.rawValue
+                self.finish(entry, state: state, detail: detail, version: nil)
+                throw error
+            }
+            self.checks[version] = nil
+            if entry.upload { self.status = "Backup verified. See Transfers for individual results." }
+            self.finish(entry, state: .complete, detail: version != entry.id && entry.upload ? "Unchanged · verified" : "Verified", version: version)
+        }
+    }
+
+    private func perform(_ entry: Transfer) async throws -> UUID {
+        if let input = entry.input {
+            let previous = book?.latest(input.grant)?.version
+            return try await cloud.archive(entry, previous: previous) { update in
+                Task { @MainActor in self.record(entry.id, update) }
+            }
+        }
+        guard let item = item(entry.version), let plan = plans[entry.id] else { throw ArchiveFailureUI.review }
+        saved = try await cloud.saveLocally(item, using: plan) { event in
+            Task { @MainActor in
+                guard self.active == entry.id else { return }
+                self.progress = event
+                self.record(entry.id, TransferUpdate(event))
+            }
+        }
+        return item.id
+    }
+
+    private func record(_ id: UUID, _ update: TransferUpdate) {
+        guard active == id, let i = transfers.firstIndex(where: { $0.id == id }) else { return }
+        book?.jobs[i].apply(update)
+        guard Date().timeIntervalSince(lastWrite) >= 1, let book else { return }
+        do { try catalog?.persist(book); lastWrite = Date() }
+        catch {
+            unsavedHistory = true
+            if stopping == nil { stopping = transfers[i].upload ? .paused : .waiting }
+            job?.cancel()
+        }
+    }
+
+    private func finish(_ entry: Transfer, state: TransferState, detail: String, version: UUID?) {
+        book?.finish(entry.id, state: state, detail: detail, version: version,
+                     needsRepair: !entry.upload && saved?.needsRepair == true)
+        persistOutcome()
+    }
+
+    func item(_ version: UUID) -> BackupSummary? { catalog?.versions.first { $0.id == version } }
+
+    func associated(_ entry: Entry) -> Transfer? {
+        transfers.last { job in
+            !job.export && job.state == .complete && (entry.id == job.target || entry.id.hasPrefix(job.target + "/"))
+        }
+    }
+
+    func label(_ entry: Entry, at now: Date) -> String {
+        if let current = transfers.first(where: { ($0.state.active || $0.state == .queued) &&
+            (entry.id == $0.target || entry.id.hasPrefix($0.target + "/")) }) { return current.state.rawValue.capitalized }
+        let last = associated(entry)
+        let check = checks.values.lazy.filter { $0.covers(entry) }.max { $1.supersedes($0, at: now) }
+        let status = check?.status(for: entry, at: now) ?? (last == nil && !stale ? .local : .unknown)
+        let pinned = pins.contains { id in checks[id]?.covers(entry) == true || id == last?.version }
+        return status.rawValue + (pinned ? " · Pinned" : "")
+    }
+
+    func togglePin(_ item: BackupSummary) {
+        guard catalog?.versions.contains(item) == true else { return }
+        do {
+            try change { book in
+                if !book.pins.insert(item.id).inserted { book.pins.remove(item.id) }
+            }
+            if pins.contains(item.id) { verify([item], drive: false) }
+        } catch { status = error.localizedDescription }
+    }
+
+    private func inspection(_ label: String) -> @Sendable (InspectionProgress) -> Void {
+        let id = UUID()
+        inspectionID = id
+        status = label
+        return { [weak self] report in
+            Task { @MainActor in
+                guard let self, self.inspectionID == id else { return }
+                self.status = "\(label) · \(report.name) · \(report.files) files · \(bytes(report.bytes)) · \(Int(report.seconds))s"
+            }
+        }
+    }
+
+    @discardableResult private func inspect(_ item: BackupSummary, drive: Bool, label: String) async throws -> BackupCheck {
+        let grant = transfers.last { $0.version == item.id && $0.upload && $0.state == .complete }?.input?.grant
+        let previous = checks.removeValue(forKey: item.id)
+        defer { inspectionID = nil }
+        let local = try await cloud.check(item, source: grant, verifyDrive: drive, inspection: inspection(label))
+        let result = drive ? local : local.retainingRemote(from: previous)
+        checks[item.id] = result
+        if drive { book?.checks[item.id] = result.remoteVerified }
+        return result
+    }
+
+    func verify(_ items: [BackupSummary], drive: Bool = true) {
+        run("Checking file contents…") {
+            let start = ProcessInfo.processInfo.systemUptime
+            var verified = 0, unavailable = 0, failures = [String]()
+            if drive {
+                for item in items { self.checks[item.id] = nil }
+            }
+            defer { if drive { self.persistOutcome() } }
+            // Check newer versions last so old versions of the same path don't mask them.
+            for (index, item) in items.sorted(by: { $0.archived < $1.archived }).enumerated() {
+                try Task.checkCancellation()
+                do {
+                    let result = try await self.inspect(item, drive: drive, label: "Checking \(index + 1)/\(items.count) · \(item.name)")
+                    if drive ? result.remoteVerified != nil : result.local == .identical { verified += 1 }
+                    else { unavailable += 1 }
+                } catch let error as BackupItemFailure {
+                    if drive { self.book?.checks[item.id] = nil }
+                    failures.append("\(item.name): \(error.localizedDescription)")
+                }
+            }
+            let elapsed = Int(ProcessInfo.processInfo.systemUptime - start)
+            self.status = "\(drive ? "Drive" : "Local") check: \(verified) verified · \(unavailable) unavailable · \(failures.count) failed · \(elapsed)s"
+            if let first = failures.first { self.status += " · \(first)" }
+        }
+    }
+
+    private func checkPins() async throws {
+        lastPinCheck = Date()
+        for id in pins {
+            try Task.checkCancellation()
+            guard let item = item(id) else { continue }
+            if let check = checks[id], Date().timeIntervalSince(check.checked) < 300 { continue }
+            do { try await inspect(item, drive: false, label: "Checking pinned copy · \(item.name)") }
+            catch is BackupItemFailure { continue }
+        }
+    }
+
+    func tick() {
+        guard job == nil, historyWarning == nil, let book else { return }
+        if transfers.contains(where: { $0.state == .queued }) { pump(); return }
+        if let rule = rules.first(where: { $0.due(at: Date(), jobs: transfers) }) {
+            run("Checking scheduled folder…") {
+                do {
+                    let last = book.latest(rule.grant)?.input
+                    let input = try await self.cloud.scheduledInput(rule, account: book.account, previous: last,
+                                                                   inspection: self.inspection("Checking scheduled folder"))
+                    self.inspectionID = nil
+                    self.status = input == nil ? "Scheduled folder unchanged." : "Changes queued."
+                    try Task.checkCancellation()
+                    try self.change { next in
+                        guard let i = next.schedules.firstIndex(where: { $0.id == rule.id && !$0.paused }) else { return }
+                        next.schedules[i].checked(at: Date(), note: input == nil ? "No changes" : "Changes queued")
+                        if let input { next.enqueue(input, schedule: rule.id) }
+                    }
+                } catch {
+                    try self.change { next in
+                        if let i = next.schedules.firstIndex(where: { $0.id == rule.id }) {
+                            next.schedules[i].checked(at: Date(), note: error is URLError ? "Offline. Will check again." : error.localizedDescription)
+                        }
+                    }
+                    throw error
+                }
+            }
+        } else if !pins.isEmpty && Date().timeIntervalSince(lastPinCheck) >= 300 {
+            run("Checking pinned copies…", keeping: saved) { try await self.checkPins() }
+        }
+    }
+
+    func editRule(_ rule: BackupSchedule, remove: Bool) {
+        do {
+            try change { book in
+                guard let i = book.schedules.firstIndex(where: { $0.id == rule.id }) else { return }
+                if remove { book.schedules.remove(at: i) }
+                else { book.schedules[i].paused.toggle(); book.schedules[i].next = Date() }
+                if remove || !rule.paused {
+                    for j in book.jobs.indices where book.jobs[j].schedule == rule.id && book.jobs[j].state != .complete {
+                        book.jobs[j].state = .cancelled
+                    }
+                }
+            }
+            if let active, transfers.contains(where: { $0.id == active && $0.schedule == rule.id }) { job?.cancel() }
+            tick()
+        } catch { status = error.localizedDescription }
+    }
+
+    private func reconcileDownloads() async throws {
+        for entry in transfers where !entry.upload && entry.state == .waiting {
+            try Task.checkCancellation()
+            guard let item = item(entry.version), let destination = try? entry.retryDestination() else { continue }
+            let mode: RestoreMode = entry.export ? .saveAs((entry.target as NSString).lastPathComponent) : .saveLocally
+            if let plan = try? await cloud.plan(item, into: destination, mode: mode), plan.result == .identical {
+                finish(entry, state: .waiting, detail: "Matching copy found. Review to use it without downloading.", version: nil)
+            }
+        }
+    }
+
+    func repair(_ result: LocalSave) {
+        run("Rechecking the local copy…", keeping: result) {
+            self.saved = try await self.cloud.repairLocation(result)
+            self.book?.resolveRepair(version: result.item.id, target: result.url.path)
+            self.persistOutcome()
+            self.checks[result.item.id] = nil
+            self.status = "Location repaired."
+        }
+    }
+
+    func repair(_ entry: Transfer, selected: URL? = nil) {
+        guard let item = item(entry.version), entry.needsRepair, entry.account == book?.account else { return }
+        run("Rechecking the saved copy…") {
+            let result = try await self.cloud.repairLocation(entry, for: item, selected: selected)
+            self.saved = result
+            guard !result.needsRepair else { self.status = "Still unable to save the location. Check disk space."; return }
+            self.book?.resolveRepair(version: item.id, target: entry.target)
+            self.persistOutcome()
+            self.checks[item.id] = nil
+            self.status = "Location repaired without downloading."
+        }
+    }
+
+    func show(_ result: LocalSave, reveal: Bool) {
+        do {
+            try result.withAccess { url in
+                if reveal { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                else if !NSWorkspace.shared.open(url) { status = "Couldn’t open this item. Try Reveal in Finder." }
+            }
+        } catch { status = error.localizedDescription }
+    }
+}
+
+private enum ArchiveFailureUI: LocalizedError {
+    case noAccount, enrolled, review
+    case history(String)
+    var errorDescription: String? {
+        switch self {
+        case .noAccount: "Connect the correct Google account and refresh the catalog."
+        case .enrolled: "This folder already has a schedule. Manage it in Transfers."
+        case .review: "Review the download destination again."
+        case .history(let message): message
+        }
+    }
+}

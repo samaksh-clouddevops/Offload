@@ -1,6 +1,6 @@
 # Google Drive backup, Save Locally and sync
 
-**Status: Phases 1A–1C implemented locally; macOS validation pending.** Checkboxes track implementation, not shipped releases. Phase numbers here refer only to this roadmap. See [Architecture](Architecture.md) for the existing archive protocol and [README](README.md#google-drive-archive-and-restore) for today's controls.
+**Status: Phases 1–6 have local implementations; native macOS and live Drive validation pending.** Checkboxes track implementation, not shipped releases. Phase numbers here refer only to this roadmap. See [Architecture](Architecture.md) for the existing archive protocol and [README](README.md#google-drive-archive-and-restore) for today's controls.
 
 ## Product direction
 
@@ -68,10 +68,10 @@ Use one browser for local files and Offload-managed backups. Start with manual t
 
 **Depends on:** Phase 1 account isolation. **Deliverable:** start a verified backup from Storage Explorer or Google Drive.
 
-- [ ] Show account, connection state, last successful refresh and available Google storage when reported. Keep custom OAuth setup for development; use a configured desktop client for distributed builds.
-- [ ] Add **Save to Google Drive** in `App.swift` and `CloudView.swift`. Show selected items, total bytes, hidden-file inclusion, quota warnings and exclusions before confirmation. Collapse selections nested inside selected folders.
-- [ ] Reuse `CloudWorkspace.archive` and `ArchiveEngine.archive`. Skip an unchanged backup only after matching a complete inventory and checking the remote version. Otherwise create an independent version. Do not reuse a changed file's previous receipt.
-- [ ] Show per-item outcomes, including failures and retries. Recheck the source before publishing a manifest. Never label a changed or partially uploaded source as backed up.
+- [x] Show account, connection state, last successful refresh and available Google storage when reported. Keep custom OAuth setup for development and support a packaged desktop client.
+- [x] Add **Save to Google Drive** in `App.swift` and `CloudView.swift`. Show selected items, total bytes, hidden-file inclusion, quota warnings and exclusions before confirmation. Collapse selections nested inside selected folders.
+- [x] Reuse `CloudWorkspace.archive` and `ArchiveEngine.archive`. Check the inventory, remote manifest receipt and each file before reusing a version. Create an independent version for changed content or a missing remote member. Stop on inconclusive errors.
+- [x] Show per-item outcomes, including failures and retries. Recheck the source before publishing a manifest. Never label a changed or partially uploaded source as backed up.
 
 **Exit tests:** unchanged selection, overlapping roots, missing remote member, changed source, quota exhaustion, retry and mixed batch results. Restore both the previous and the new version and compare their bytes.
 
@@ -79,9 +79,10 @@ Use one browser for local files and Offload-managed backups. Start with manual t
 
 **Depends on:** Phases 1–2. **Deliverable:** answer where a file exists and which version is available offline.
 
-- [ ] Keep local availability, remote verification time, transfer state and pin preference independent. Associate versions by account and stable IDs, not names alone. Keep local paths and grants on this Mac.
-- [ ] In Storage Explorer and Google Drive, show **Local Only**, **Backed Up**, **Cloud Only**, **Changes Pending**, **Conflict** or **Unverified**. A denied folder or unmounted disk means unknown, not cloud-only. Show transfer progress and pins separately.
-- [ ] Add version history and **Keep on This Mac**. Saving an older version follows Phase 1 conflict rules. If pinned content goes missing, notify the user and offer recovery rather than silently replacing anything.
+- [x] Keep local availability, remote verification time, transfer state and pin preference independent. Associate versions by account and stable IDs, not names alone. New manifests omit absolute local paths and grants.
+- [x] Show status from scan and verification evidence in Storage Explorer and Cloud Archive. A denied folder or unmounted disk is unverified. Show transfer progress and pins separately.
+- [x] Add version history and **Keep on This Mac**. Older versions follow Phase 1 conflict rules. Missing pinned copies show an in-app warning and a recovery action. Ungrouped legacy versions remain separate.
+- [x] Keep the original Drive verification time during local pin checks. Show inspection progress and elapsed time. Continue past individual record failures, but stop on cancellation, network or account errors.
 
 **Exit tests:** offline and stale records, renamed files, disconnected SSD, modified local copy, previous-version export, pin/unpin, restart and account switch. Unpinning must leave the local file intact.
 
@@ -89,9 +90,10 @@ Use one browser for local files and Offload-managed backups. Start with manual t
 
 **Depends on:** manual transfers and account-scoped state. **Deliverable:** transfers survive navigation and recover safely after interruption.
 
-- [ ] Move job ownership out of `CloudView` into an app-level queue. Start with one active cloud operation, consistent with `CloudWorkspace`. Persist account, operation ID, version, direction, state and progress; keep credentials and upload session URLs in Keychain.
-- [ ] Add a Transfers screen with bytes, meaningful progress, cancel, retry and pause where supported. Distinguish queued, running, verifying, waiting for user, failed and complete. Never promise download resume if a restart is required.
-- [ ] On launch, reconcile pending work with verified receipts and existing destinations. Resume supported uploads from the acknowledged offset. Retry transient failures with bounded backoff; require user action for permission, quota or content conflicts.
+- [x] Move job ownership out of `CloudView` into a shared `CloudLibrary`. Use one active operation. Persist account, operation ID, version, direction, state and progress; keep credentials and upload session URLs in Keychain.
+- [x] Add Transfers with bytes, progress, cancel, retry and upload pause. Interrupted downloads require fresh review, not byte resume.
+- [x] Leave interrupted uploads paused on launch. On resume, verify receipts and continue supported uploads from the acknowledged offset. Recheck existing download destinations. Bound transient read and chunk retries; require user action for permission, quota or content conflicts.
+- [x] Stop the queue on unsaved outcomes. Preserve unreadable journals before a confirmed reset. Allow Save Locally without a journal and retain pending location repairs through history compaction when history is writable.
 
 **Exit tests:** navigate away, relaunch during transfer and after installation, expire a login, interrupt the network, cancel queued work and switch accounts. No duplicate installation, cross-account retry or false success.
 
@@ -99,8 +101,9 @@ Use one browser for local files and Offload-managed backups. Start with manual t
 
 **Depends on:** Phase 4. **Deliverable:** selected folders back up changes without becoming two-way mirrors.
 
-- [ ] Let users opt in per folder, choose a schedule and pause automation. Explain when the app must be running. Exclude Offload's staging, catalog and export locations to prevent feedback loops.
-- [ ] Coalesce rapid changes, wait for stable content and recheck before upload. Reconcile missed events on launch. Queue changed sources only; preserve historical versions when local items disappear.
+- [x] Let users opt in per folder, choose an interval and pause or stop automation. Offload must be running. Reject sources overlapping application data, staging and recorded outputs.
+- [x] Poll due folders and require two stable inventories before queuing. Recheck before upload. Catch up overdue checks after launch. Queue only changed roots as complete versions, not file-level deltas. Never propagate deletion.
+- [x] Release cancelled output reservations, reconcile interrupted saves and let users review exclusions. Only forget paths confirmed missing under an accessible parent.
 
 **Exit tests:** repeated edits, open project saves, offline edits, missed events, renamed or removed sources, stale grants and disabled automation. No implicit enrollment or remote deletion.
 
@@ -108,16 +111,20 @@ Use one browser for local files and Offload-managed backups. Start with manual t
 
 **Depends on:** trustworthy version and availability data. **Deliverable:** review recommendations without modifying originals.
 
-- [ ] In `StorageDashboard.swift`, separate logical backed-up bytes from estimated local allocation. Exclude pinned, changed, inaccessible and unverified items from potential savings. Explain hard links and shared APFS blocks.
-- [ ] Separate **file contents verified** from **project dependencies reviewed**. Flag external samples, plugins and licenses as unknown unless independently checked. Offer Review or Back Up, not removal.
+- [x] In `StorageDashboard.swift`, separate verified indexed logical bytes from estimated local allocation. Exclude pinned, changed, inaccessible and unverified items from potential savings. Explain hard links and shared APFS blocks.
+- [x] Separate **file contents verified** from **project dependencies reviewed**. Flag external samples, plugins and licenses as unknown and exclude recognized projects from estimates. Offer Review or Back Up, not removal.
+- [x] Prefer the latest inspection for overlapping files and folders. Suppress estimates when pin history cannot be read.
 
 **Exit tests:** extend `StorageAnalysisTests.swift` for overlapping folders, hard links, pinned items, stale evidence and incomplete music projects. Recommendations must not mutate local or Drive data.
 
 ## Release checks and decisions
 
+- [ ] On macOS with disposable fixtures, interrupt an upload and a save, relaunch, repair a location and confirm no duplicate download. Test history write failure, retry, and confirmed preservation of a damaged test journal.
+- [ ] Check a mixed batch with an invalid version, cancel a large inspection and verify that local pin checks do not renew Drive verification. Test exclusion review with a disconnected volume and a confirmed missing output.
+
 For each phase, run focused tests followed by `swift test` and the existing macOS packaging and signature checks. Use simulated Drive for CI. Before the first release, use a dedicated test account and disposable fixtures on a Mac to back up a nested folder, refresh the catalog, save to an external SSD, edit one file and repeat Save Locally. Confirm Keep Both preserves both versions, Finder opens the correct path and the Drive backup remains intact.
 
-**Decisions to confirm before coding:**
+**Current defaults:**
 
 1. Start with Offload-managed backups only and one connected account at a time? **Recommended: yes.**
 2. Suggest the authorized original location first or always use a dedicated downloads folder? **Recommended: original first, show the exact path and confirm.**

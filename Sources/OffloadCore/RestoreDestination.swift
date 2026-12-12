@@ -9,9 +9,13 @@ public struct RestoreDestination: Sendable {
     let requiresScope: Bool
 
     public init(selected folder: URL) {
+        self.init(selected: folder, savedName: nil)
+    }
+
+    init(selected folder: URL, savedName: String?) {
         self.folder = folder
         isDefault = false
-        savedName = nil
+        self.savedName = savedName
         requiresScope = false
     }
 
@@ -62,6 +66,13 @@ public struct RestoreDestination: Sendable {
         let scoped = try? folder.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
         let data = try scoped ?? folder.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         return Bookmark(path: folder.path, scoped: scoped != nil, data: data)
+    }
+
+    func retryData() throws -> Data { try PropertyListEncoder().encode(bookmark()) }
+
+    static func retry(_ data: Data, name: String) throws -> RestoreDestination {
+        let parent = try PropertyListDecoder().decode(Bookmark.self, from: data)
+        return try RestoreDestination(parent, isDefault: false, savedName: RestoreMode.saveAs(name).name(for: name))
     }
 
     private struct SavedCopy: Codable {

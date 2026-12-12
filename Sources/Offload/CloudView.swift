@@ -1,111 +1,9 @@
 import SwiftUI
 import OffloadCore
 
-// All windows must stop displaying the previous account when any window disconnects.
-@MainActor @Observable private final class CloudLibrary {
-    static let shared = CloudLibrary()
-    private let cloud = CloudWorkspace.shared
-    private var opened = false
-    private(set) var signedIn = false
-    private(set) var catalog: BackupCatalog?
-    private(set) var job: Task<Void, Never>?
-    private(set) var progress: RestoreProgress?
-    private(set) var saved: LocalSave?
-    private(set) var retry: SaveReviewRequest?
-    private(set) var status = ""
-    private(set) var stale = true
-
-    func open() {
-        guard !opened else { return }
-        opened = true
-        run("Reading saved backups…") {
-            try await self.reload()
-            if self.signedIn { try await self.refresh() }
-        }
-    }
-
-    private func reload() async throws {
-        signedIn = try await cloud.connected()
-        if signedIn { catalog = try await cloud.cachedCatalog() }
-        else { catalog = nil; stale = true }
-        if let saved, catalog?.versions.contains(saved.item) != true { self.saved = nil }
-        if let retry, catalog?.versions.contains(retry.item) != true { self.retry = nil }
-    }
-
-    func refresh() async throws {
-        status = "Refreshing Google Drive backups…"
-        stale = true
-        let skipped = try await cloud.recover()
-        stale = skipped > 0
-        status = skipped == 0 ? "Catalog refreshed." : "Skipped \(skipped) invalid or conflicting Drive records."
-    }
-
-    func save(_ item: BackupSummary, using plan: RestorePlan) {
-        let label = plan.result == .identical ? "Verifying the local copy…" : "Preparing to save \(item.name)…"
-        run(label) {
-            let (events, continuation) = AsyncStream<RestoreProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            let updates = Task { @MainActor in
-                for await event in events {
-                    guard !Task.isCancelled else { break }
-                    self.progress = event
-                }
-            }
-            defer {
-                continuation.finish()
-                updates.cancel()
-                self.progress = nil
-            }
-            do {
-                self.saved = try await self.cloud.saveLocally(item, using: plan) { event in
-                    continuation.yield(event)
-                }
-            } catch {
-                self.retry = SaveReviewRequest(item, retrying: plan)
-                throw error
-            }
-        }
-    }
-
-    func repair(_ result: LocalSave) {
-        run("Rechecking the local copy…", keeping: result) {
-            self.saved = try await self.cloud.repairLocation(result)
-            self.status = "Location repaired."
-        }
-    }
-
-    func show(_ result: LocalSave, reveal: Bool) {
-        do {
-            try result.withAccess { url in
-                if reveal { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                else if !NSWorkspace.shared.open(url) { status = "Couldn’t open this item. Try Reveal in Finder." }
-            }
-        } catch {
-            status = error.localizedDescription
-        }
-    }
-
-    func run(_ label: String, keeping result: LocalSave? = nil, operation: @escaping @MainActor () async throws -> Void) {
-        guard job == nil else { return }
-        saved = result
-        retry = nil
-        status = label
-        job = Task {
-            defer { job = nil }
-            do {
-                try await operation()
-                if status == label { status = "" }
-            } catch {
-                if error is URLError { stale = true }
-                status = Task.isCancelled || error is CancellationError ? "Cancelled." : error.localizedDescription
-            }
-            // A successful login may have been followed by a failed or cancelled refresh.
-            do { try await reload() }
-            catch { catalog = nil; retry = nil; stale = true; status = error.localizedDescription }
-        }
-    }
-}
-
 struct CloudView: View {
+    @State private var upload: BackupSelection?
+    @State private var history: UUID?
     @State private var setup = false
     @State private var review: SaveReviewRequest?
     @State private var clientID = ""
@@ -119,6 +17,7 @@ struct CloudView: View {
             Text("Folders include hidden files. Plugins, external dependencies, extended attributes and permissions require a separate backup.").font(.callout)
             if let catalog = library.catalog {
                 Label(catalog.accountLabel, systemImage: "person.crop.circle").font(.headline)
+                Text("Google storage available: \(catalog.available.map(bytes) ?? "Unknown")").font(.caption)
                 Text("Last complete refresh: \(catalog.lastRefresh?.formatted() ?? "Not yet refreshed") · Catalog records do not guarantee current file availability.")
                     .font(.caption).foregroundStyle(.secondary)
                 if library.stale {
@@ -131,9 +30,8 @@ struct CloudView: View {
             }
             HStack {
                 if library.signedIn {
-                    Button("Archive File or Folder…") {
-                        if let url = choose(files:true,folders:true,prompt:"Archive to Drive") { library.run("Archiving and verifying…") { try await cloud.archive(url) } }
-                    }
+                    Button("Save to Google Drive…") { upload = BackupSelection.choose() }.disabled(library.historyWarning != nil)
+                    Button("Automatically Back Up…") { upload = BackupSelection.choose(automatic: true) }.disabled(library.historyWarning != nil)
                     Button("Refresh Catalog") { library.run("Connecting…") { try await library.refresh() } }
                     Button("Disconnect") { library.run("Disconnecting…") { try await cloud.disconnect() } }
                 } else {
@@ -147,23 +45,41 @@ struct CloudView: View {
                     Button("Configure Google client…") { setup = true }
                 }
             }.disabled(library.job != nil)
+            if let warning = library.historyWarning { Text(warning).foregroundStyle(.orange) }
             transferStatus
             if library.catalog?.versions.isEmpty == true && library.job == nil {
                 Text("No saved backups for this account. Archive an item or refresh the catalog.")
             }
-            List(library.catalog?.versions ?? []) { item in
+            if history != nil { Button("Show all versions") { history = nil } }
+            List((library.catalog?.versions ?? []).filter { history == nil || ($0.series ?? $0.id) == history }) { item in
                 HStack {
                     Image(systemName: item.isFolder ? "folder" : "doc")
                     VStack(alignment:.leading) {
                         Text(item.name).lineLimit(1).truncationMode(.middle)
                         Text("\(item.archived.formatted()) · \(bytes(item.bytes)) · \(item.fileCount) \(item.fileCount == 1 ? "file" : "files")")
                             .font(.caption).foregroundStyle(.secondary)
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            let check = library.checks[item.id]
+                            Text((check?.status(at: context.date) ?? .unknown).rawValue + (library.pins.contains(item.id) ? " · Pinned" : ""))
+                                .font(.caption)
+                        }
+                        if let date = library.book?.checks[item.id] { Text("Drive verified: \(date.formatted())").font(.caption2) }
+                        if library.pins.contains(item.id), library.checks[item.id]?.local != .identical {
+                            Text("Pinned copy needs checking. Use Save Locally to review recovery.").foregroundStyle(.orange).font(.caption)
+                        }
                     }
                     Spacer()
+                    Menu("Version") {
+                        Button("Check Contents") { library.verify([item]) }
+                        Button("Version History") { history = item.series ?? item.id }
+                        Button(library.pins.contains(item.id) ? "Unpin" : "Keep on This Mac") { library.togglePin(item) }
+                    }.fixedSize().disabled(library.job != nil)
                     Button("Save Locally…") { review = SaveReviewRequest(item) }.disabled(!library.signedIn || library.job != nil)
                 }
             }
-        }.sheet(item: $review) { request in
+        }.sheet(item: $upload) { BackupReview(selection: $0) }
+        .onChange(of: library.catalog?.accountKey) { history = nil; upload = nil }
+        .sheet(item: $review) { request in
             RestoreReview(request: request, busy: library.job != nil) { plan in
                 library.save(request.item, using: plan)
             }
@@ -207,11 +123,17 @@ struct CloudView: View {
                         Text("\(bytes(progress.downloadedBytes)) of \(bytes(progress.totalBytes)) downloaded · \(progress.verifiedFiles) of \(progress.totalFiles) files verified")
                             .font(.caption).monospacedDigit()
                     }
+                } else if let entry = library.transfers.first(where: { $0.state.active }) {
+                    VStack(alignment: .leading) {
+                        Text("\(entry.state.rawValue.capitalized): \(entry.detail)").lineLimit(1)
+                        ProgressView(value: Double(entry.bytes), total: Double(max(1, entry.total)))
+                        Text("\(bytes(entry.bytes)) of \(bytes(entry.total)) · See Transfers").font(.caption)
+                    }
                 } else {
                     ProgressView().controlSize(.small)
                     Text(library.status)
                 }
-                Button("Cancel") { job.cancel() }
+                Button(job.isCancelled ? "Cancelling…" : "Cancel") { job.cancel() }.disabled(job.isCancelled)
             }
         } else {
             if let saved = library.saved {
@@ -235,9 +157,4 @@ struct CloudView: View {
         }
     }
 
-    func choose(files: Bool,folders: Bool,prompt: String) -> URL? {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = files; panel.canChooseDirectories = folders; panel.prompt = prompt
-        return panel.runModal() == .OK ? panel.url : nil
-    }
 }
