@@ -1,4 +1,19 @@
 import Foundation
+import CryptoKit
+
+struct DriveAccount: Codable, Equatable, Sendable {
+    let key: String
+    let label: String
+
+    init(permissionID: String, label: String?) throws {
+        try require(!permissionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    "Google Drive did not identify this account. Reconnect and try again.")
+        // Use the stable permission ID, not a mutable display name or email, for local storage.
+        key = SHA256.hash(data: Data(permissionID.utf8)).map { String(format: "%02x", $0) }.joined()
+        if let label, !label.isEmpty { self.label = label }
+        else { self.label = "Google Drive · \(key.prefix(8))" }
+    }
+}
 
 private struct DriveItem: Decodable {
     let id: String
@@ -7,8 +22,24 @@ private struct DriveItem: Decodable {
     let trashed: Bool?
 }
 private struct DriveList: Decodable { let files: [DriveItem]; let nextPageToken: String? }
-actor Drive: ArchiveService {
+
+private final class DriveDownloadProgress: NSObject, URLSessionDownloadDelegate {
+    let report: @Sendable (Int64) -> Void
+    init(report: @escaping @Sendable (Int64) -> Void) { self.report = report }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard (downloadTask.response as? HTTPURLResponse)?.statusCode == 200 else { return }
+        report(totalBytesWritten)
+    }
+
+    // The async download API, not this delegate, owns the temporary URL.
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+}
+
+actor Drive: RecoverySource {
     let login: GoogleLogin
+    private var uploadAccount: DriveAccount?
     private let transport: URLSession
     private let tokenProvider: @Sendable (Bool) async throws -> String
     private let loadSession: @Sendable (String) throws -> Data?
@@ -25,13 +56,32 @@ actor Drive: ArchiveService {
         loadSession = load; saveSession = save; clearSession = clear
     }
     private let api = "https://www.googleapis.com/drive/v3/files"
+    func account() async throws -> DriveAccount {
+        struct About: Decodable {
+            struct User: Decodable {
+                let permissionId: String
+                let emailAddress: String?
+                let displayName: String?
+            }
+            let user: User
+        }
+        uploadAccount = nil
+        let url = URL(string: "https://www.googleapis.com/drive/v3/about")!.appending(queryItems: [
+            URLQueryItem(name: "fields", value: "user(permissionId,emailAddress,displayName)")
+        ])
+        let (data, _) = try await send(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        let user = try JSONDecoder().decode(About.self, from: data).user
+        let account = try DriveAccount(permissionID: user.permissionId, label: user.emailAddress ?? user.displayName)
+        uploadAccount = account
+        return account
+    }
     func list(query: String) async throws -> [String] {
         var result = [String](), next: String?
         repeat {
             var components = URLComponents(string:api)!
             components.queryItems = [URLQueryItem(name:"q",value:"trashed=false and "+query),URLQueryItem(name:"fields",value:"nextPageToken,files(id)"),URLQueryItem(name:"pageSize",value:"100")]
             if let next { components.queryItems?.append(URLQueryItem(name:"pageToken",value:next)) }
-            let (data,_) = try await send(URLRequest(url:components.url!))
+            let (data,_) = try await send(URLRequest(url:components.url!, cachePolicy: .reloadIgnoringLocalCacheData))
             let list = try JSONDecoder().decode(DriveList.self,from:data)
             result += list.files.map(\.id)
             next = list.nextPageToken
@@ -39,7 +89,7 @@ actor Drive: ArchiveService {
         return result
     }
     func folder(tag: String, name: String, parent: String?) async throws -> String {
-        let filter = "mimeType='application/vnd.google-apps.folder' and appProperties has { key='offloadRole' and value='\(tag)' }"
+        let filter = "'me' in owners and mimeType='application/vnd.google-apps.folder' and appProperties has { key='offloadRole' and value='\(tag)' }"
         let ids = try await list(query:filter+(parent.map { " and '\($0)' in parents" } ?? ""))
         if let first = ids.first { return first }
         var body: [String:Any] = ["name":name,"mimeType":"application/vnd.google-apps.folder","appProperties":["offloadRole":tag]]
@@ -74,26 +124,30 @@ actor Drive: ArchiveService {
         guard item.trashed == false, let size = item.size.flatMap(Int64.init) else { throw ArchiveFailure.reason("Cloud file is unavailable.") }
         return RemoteMetadata(size:size,sha256:item.sha256Checksum)
     }
-    func download(_ id: String,to url: URL) async throws {
+    func download(_ id: String, to url: URL, progress: @escaping @Sendable (Int64) -> Void) async throws {
         let remote = try itemURL(id).appending(queryItems:[URLQueryItem(name:"alt",value:"media")])
         for attempt in 0...1 {
-            var req = URLRequest(url:remote)
+            try Task.checkCancellation()
+            var req = URLRequest(url: remote, cachePolicy: .reloadIgnoringLocalCacheData)
             req.setValue("Bearer "+(try await tokenProvider(attempt == 1)),forHTTPHeaderField:"Authorization")
-            let (temp,response) = try await transport.download(for:req)
+            let (temp,response) = try await transport.download(for: req, delegate: DriveDownloadProgress(report: progress))
             defer { try? FileManager.default.removeItem(at:temp) }
+            try Task.checkCancellation()
             let status = (response as? HTTPURLResponse)?.statusCode
             if status == 401 && attempt == 0 { continue }
-            try require(status == 200,"Drive download failed.")
+            try require(status != 404, "Drive could not find this file. Refresh the catalog or choose another version.")
+            try require(status == 200, "Drive download failed. Check your account and connection, then retry.")
             try FileManager.default.copyItem(at:temp,to:url)
             return
         }
         throw URLError(.userAuthenticationRequired)
     }
     func upload(_ url: URL,name: String,key: String,parent: String) async throws -> String {
+        guard let account = uploadAccount else { throw ArchiveFailure.reason("Verify the Drive account before uploading.") }
         _ = try itemURL(parent)
-        let existing = try await list(query:"'\(parent)' in parents and appProperties has { key='offloadKey' and value='\(key)' }")
+        let existing = try await list(query:"'me' in owners and '\(parent)' in parents and appProperties has { key='offloadKey' and value='\(key)' }")
         if let id = existing.first { return id }
-        let slot = "session-\(parent)-\(key)"
+        let slot = "session-\(account.key)-\(parent)-\(key)"
         guard let size = try url.resourceValues(forKeys:[.fileSizeKey]).fileSize else { throw CocoaError(.fileReadUnknown) }
         var session = try loadSession(slot).flatMap { String(data:$0,encoding:.utf8) }.flatMap(URL.init(string:))
         var probe = session != nil

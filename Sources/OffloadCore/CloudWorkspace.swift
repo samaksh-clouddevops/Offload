@@ -8,10 +8,15 @@ public actor CloudWorkspace {
         try require(!busy,"Another cloud operation is running.")
         busy = true
     }
-    private func catalog() throws -> URL {
-        let directory = try FileManager.default.url(for:.applicationSupportDirectory,in:.userDomainMask,appropriateFor:nil,create:true).appendingPathComponent("Offload/Recovery")
-        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
-        return directory
+    private func catalog(for account: DriveAccount) throws -> RecoveryCatalog {
+        let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                               appropriateFor: nil, create: true).appendingPathComponent("Offload/Recovery")
+        return try RecoveryCatalog(root: root, account: account)
+    }
+    private func verifiedCatalog() async throws -> RecoveryCatalog {
+        let account = try await drive.account()
+        try await drive.login.remember(account)
+        return try catalog(for: account)
     }
     public func connected() throws -> Bool { try Vault.read("login") != nil }
     public func configured() throws -> Bool {
@@ -29,20 +34,18 @@ public actor CloudWorkspace {
         try begin(); defer { busy = false }
         try await drive.login.disconnect()
     }
-    public func versions() throws -> [RecoveryManifest] {
-        try FileManager.default.contentsOfDirectory(at:catalog(),includingPropertiesForKeys:nil).filter { $0.pathExtension == "json" }.map {
-            let m = try JSONDecoder().decode(RecoveryManifest.self,from:Data(contentsOf:$0))
-            try m.validate()
-            return m
-        }.sorted { $0.archived > $1.archived }
+    public func cachedCatalog() throws -> BackupCatalog? {
+        guard let account = try GoogleLogin.cachedAccount() else { return nil }
+        return try catalog(for: account).snapshot()
     }
     public func archive(_ url: URL) async throws {
         try begin(); defer { busy = false }
+        let catalog = try await verifiedCatalog()
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         let root = try await drive.folder(tag:"root",name:"Offload",parent:nil)
         let manifests = try await drive.folder(tag:"recovery",name:"_Recovery_Manifests_",parent:root)
-        let dir = try catalog()
+        let dir = catalog.directory
         let pending = dir.appendingPathComponent("pending.plist")
         var jobs = FileManager.default.fileExists(atPath:pending.path) ? try PropertyListDecoder().decode([String:UUID].self,from:Data(contentsOf:pending)) : [:]
         let key = root+"|"+url.path
@@ -54,31 +57,47 @@ public actor CloudWorkspace {
         jobs.removeValue(forKey:key)
         try PropertyListEncoder().encode(jobs).write(to:pending,options:.atomic)
     }
-    public func recover() async throws {
+    public func recover() async throws -> Int {
         try begin(); defer { busy = false }
-        let parents = try await drive.list(query:"appProperties has { key='offloadRole' and value='recovery' }")
-        for parent in parents {
-            let ids = try await drive.list(query:"'\(parent)' in parents")
-            for id in ids {
-                let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-                defer { try? FileManager.default.removeItem(at:temp) }
-                let meta = try await drive.metadata(id)
-                try require(meta.size <= 64*1024*1024,"Recovery manifest exceeds import limit.")
-                try await drive.download(id,to:temp)
-                if let digest = meta.sha256 { try require(try checksum(temp) == digest,"Damaged recovery manifest.") }
-                let data = try Data(contentsOf:temp)
-                let m = try JSONDecoder().decode(RecoveryManifest.self,from:data)
-                try m.validate()
-                let destination = try catalog().appendingPathComponent("\(m.id).json")
-                if FileManager.default.fileExists(atPath:destination.path) { continue }
-                try data.write(to:destination,options:.withoutOverwriting)
-            }
-        }
+        let catalog = try await verifiedCatalog()
+        return try await catalog.refresh(from: drive)
     }
-    public func restore(_ m: RecoveryManifest, into folder: URL) async throws {
+    private func localCatalog(for item: BackupSummary) throws -> RecoveryCatalog {
+        guard let account = try GoogleLogin.cachedAccount(), account.key == item.accountKey else {
+            throw ArchiveFailure.reason("The Google account changed. Select the backup again.")
+        }
+        return try catalog(for: account)
+    }
+    public func suggestedDestination(for item: BackupSummary) throws -> RestoreDestination? {
+        let catalog = try localCatalog(for: item)
+        return try RestoreDestination.saved(for: item, in: catalog) ?? RestoreDestination.suggested(for: item)
+    }
+    public func remember(_ destination: RestoreDestination, for item: BackupSummary, asDefault: Bool) throws {
+        _ = try localCatalog(for: item)
+        try destination.remember(for: item, asDefault: asDefault)
+    }
+    public func plan(_ item: BackupSummary, into destination: RestoreDestination, mode: RestoreMode) throws -> RestorePlan {
+        let manifest = try localCatalog(for: item).manifest(for: item)
+        return try RestorePlan(manifest, into: destination, mode: mode)
+    }
+    public func restore(_ item: BackupSummary, into folder: URL) async throws {
+        let plan = try self.plan(item, into: RestoreDestination(selected: folder), mode: .saveLocally)
+        try require(plan.result == .ready, "The destination already exists. Review the destination first.")
+        _ = try await restore(item, using: plan)
+    }
+    public func restore(_ item: BackupSummary, using plan: RestorePlan) async throws -> URL {
+        try await saveLocally(item, using: plan).url
+    }
+    public func saveLocally(_ item: BackupSummary, using plan: RestorePlan,
+                            progress: @escaping @Sendable (RestoreProgress) -> Void = { _ in }) async throws -> LocalSave {
         try begin(); defer { busy = false }
-        let access = folder.startAccessingSecurityScopedResource()
-        defer { if access { folder.stopAccessingSecurityScopedResource() } }
-        try await ArchiveEngine(service:drive).restore(m,into:folder)
+        let catalog: RecoveryCatalog
+        if plan.result == .identical { catalog = try localCatalog(for: item) }
+        else { catalog = try await verifiedCatalog() }
+        return try await ArchiveEngine(service: drive).save(item, using: plan, catalog: catalog, progress: progress)
+    }
+    public func repairLocation(_ save: LocalSave) throws -> LocalSave {
+        try begin(); defer { busy = false }
+        return try save.repaired(in: localCatalog(for: save.item))
     }
 }

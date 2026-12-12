@@ -39,11 +39,30 @@ private struct DesktopConfig: Decodable {
     struct Client: Codable { let client_id: String; let client_secret: String }
     let installed: Client
 }
-private struct Login: Codable { let client: DesktopConfig.Client; let refresh: String }
+private struct Login: Codable {
+    let client: DesktopConfig.Client
+    let refresh: String
+    // Optional for existing grants. A new sign-in never inherits the last account's catalog.
+    var account: DriveAccount? = nil
+}
 private struct Tokens: Decodable { let access_token: String; let refresh_token: String?; let expires_in: Double }
 
 actor GoogleLogin {
     private var access: (String,Date)?
+    static func cachedAccount() throws -> DriveAccount? {
+        guard let data = try Vault.read("login") else { return nil }
+        return try JSONDecoder().decode(Login.self, from: data).account
+    }
+    func remember(_ account: DriveAccount) throws {
+        guard let data = try Vault.read("login") else { throw ArchiveFailure.reason("Connect Google Drive first.") }
+        var login = try JSONDecoder().decode(Login.self, from: data)
+        if let previous = login.account {
+            try require(previous.key == account.key, "Google account changed. Disconnect and sign in again.")
+        }
+        guard login.account != account else { return }
+        login.account = account
+        try Vault.write("login", try JSONEncoder().encode(login))
+    }
     func disconnect() throws {
         if let data = try Vault.read("login") {
             let login = try JSONDecoder().decode(Login.self,from:data)

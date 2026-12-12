@@ -27,7 +27,28 @@ func checksum(_ url: URL) throws -> String {
 protocol ArchiveService: Sendable {
     func upload(_ url: URL, name: String, key: String, parent: String) async throws -> String
     func metadata(_ id: String) async throws -> RemoteMetadata
-    func download(_ id: String, to: URL) async throws
+    func download(_ id: String, to: URL, progress: @escaping @Sendable (Int64) -> Void) async throws
+}
+extension ArchiveService {
+    func download(_ id: String, to url: URL) async throws {
+        try await download(id, to: url, progress: { _ in })
+    }
+}
+
+public struct RestoreProgress: Sendable, Equatable {
+    public enum Phase: Sendable { case downloading, verifying, saving }
+    public let phase: Phase
+    public let path: String
+    public let downloadedBytes: Int64
+    public let totalBytes: Int64
+    public let verifiedFiles: Int
+    public let totalFiles: Int
+
+    public var fraction: Double {
+        if totalBytes > 0 { return Double(downloadedBytes) / Double(totalBytes) }
+        if totalFiles > 0 { return Double(verifiedFiles) / Double(totalFiles) }
+        return phase == .saving ? 1 : 0
+    }
 }
 struct RemoteMetadata: Sendable { let size: Int64; let sha256: String? }
 
@@ -38,7 +59,18 @@ struct Member: Codable, Equatable, Sendable {
     let digest: String?
     var remote: String?
 }
-public struct RecoveryManifest: Codable, Identifiable, Sendable {
+public struct BackupSummary: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let name: String
+    public let archived: Date
+    public let isFolder: Bool
+    public let bytes: Int64
+    public let fileCount: Int
+    let accountKey: String
+    let originalParent: String?
+}
+
+public struct RecoveryManifest: Codable, Identifiable, Sendable, Equatable {
     public let id: UUID
     public let name: String
     let version: Int
@@ -46,9 +78,29 @@ public struct RecoveryManifest: Codable, Identifiable, Sendable {
     let parent: String
     let archived: Date
     let members: [Member]
+    func totals() throws -> (bytes: Int64, count: Int) {
+        try validate()
+        var bytes: Int64 = 0
+        var count = 0
+        for member in members where member.digest != nil {
+            let (total, overflow) = bytes.addingReportingOverflow(member.size)
+            try require(!overflow, "Backup size exceeds the supported range.")
+            bytes = total
+            count += 1
+        }
+        return (bytes, count)
+    }
+    func summary(for account: DriveAccount) throws -> BackupSummary {
+        let (bytes, count) = try totals()
+        // A path supplied by Drive is only a hint to match an existing writable bookmark.
+        let path = original as NSString
+        let hint = original.hasPrefix("/") && path.lastPathComponent == name ? path.deletingLastPathComponent : nil
+        return BackupSummary(id: id, name: name, archived: archived, isFolder: members[0].digest == nil,
+                             bytes: bytes, fileCount: count, accountKey: account.key, originalParent: hint)
+    }
     func validate() throws {
         func safe(_ piece: String) -> Bool {
-            !piece.isEmpty && piece != "." && piece != ".." && !piece.contains("/") && !piece.contains("\0")
+            !piece.isEmpty && piece != "." && piece != ".." && !piece.utf8.contains(UInt8(ascii: "/")) && !piece.utf8.contains(0)
         }
         try require(version == 1 && safe(name) && members.first?.path == [], "Invalid recovery manifest.")
         var paths = Set<[String]>(), dirs = Set<[String]>()
@@ -114,25 +166,56 @@ struct ArchiveEngine {
         try data.write(to:catalog.appendingPathComponent("\(operation).json"),options:.atomic)
         return manifest
     }
-    func restore(_ manifest: RecoveryManifest, into folder: URL) async throws {
-        try manifest.validate()
+    @discardableResult
+    func restore(_ manifest: RecoveryManifest, into folder: URL, named name: String? = nil,
+                 progress: @escaping @Sendable (RestoreProgress) -> Void = { _ in }) async throws -> URL {
+        try Task.checkCancellation()
+        let totals = try manifest.totals()
+        let chosen = try RestoreMode.saveAs(name ?? manifest.name).name(for: manifest.name)
+        let target = folder.appendingPathComponent(chosen, isDirectory: false)
+        let identity = try RestoreFolder(folder)
+        try require(try RestoreFolder.info(target) == nil, "The name is already in use. Review the destination again.")
         let fm = FileManager.default
         let stage = folder.appendingPathComponent(".offload-"+UUID().uuidString)
         try fm.createDirectory(at:stage,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
-        defer { try? fm.removeItem(at:stage) }
+        let stagingID = try RestoreFolder(stage)
+        defer { if (try? RestoreFolder(stage)) == stagingID { try? fm.removeItem(at:stage) } }
         let base = stage.appendingPathComponent("payload")
+        var downloaded: Int64 = 0, verified = 0
         for member in manifest.members {
             try Task.checkCancellation()
             let url = member.path.reduce(base) { $0.appendingPathComponent($1) }
             if let id = member.remote {
-                try await service.download(id,to:url)
+                let path = member.path.isEmpty ? chosen : member.path.joined(separator: "/")
+                let offset = downloaded, completed = verified
+                let report: @Sendable (Int64) -> Void = { received in
+                    let bytes = offset + min(member.size, max(0, received))
+                    progress(RestoreProgress(phase: .downloading, path: path, downloadedBytes: bytes,
+                                             totalBytes: totals.bytes, verifiedFiles: completed, totalFiles: totals.count))
+                }
+                report(0)
+                try await service.download(id, to: url, progress: report)
+                try Task.checkCancellation()
                 let size = try url.resourceValues(forKeys:[.fileSizeKey]).fileSize
-                try require(size.map(Int64.init) == member.size && (try checksum(url)) == member.digest,"Restore size or checksum mismatch.")
+                try require(size.map(Int64.init) == member.size, "Size mismatch for \(path). Retry or refresh the catalog.")
+                downloaded += member.size
+                progress(RestoreProgress(phase: .verifying, path: path, downloadedBytes: downloaded,
+                                         totalBytes: totals.bytes, verifiedFiles: verified, totalFiles: totals.count))
+                try require(try checksum(url) == member.digest, "Checksum mismatch for \(path). Retry or refresh the catalog.")
                 try fm.setAttributes([.modificationDate:member.modified],ofItemAtPath:url.path)
+                verified += 1
             } else { try fm.createDirectory(at:url,withIntermediateDirectories:false) }
         }
         try Task.checkCancellation()
-        let target = folder.appendingPathComponent(manifest.name)
-        guard renamex_np(base.path,target.path,UInt32(RENAME_EXCL)) == 0 else { throw NSError(domain:NSPOSIXErrorDomain,code:Int(errno)) }
+        progress(RestoreProgress(phase: .saving, path: chosen, downloadedBytes: downloaded,
+                                 totalBytes: totals.bytes, verifiedFiles: verified, totalFiles: totals.count))
+        try require(try RestoreFolder(folder) == identity, "The destination changed during download.")
+        try require(try RestoreFolder(stage) == stagingID, "The staging folder changed during download.")
+        try Task.checkCancellation()
+        guard renamex_np(base.path,target.path,UInt32(RENAME_EXCL)) == 0 else {
+            if errno == EEXIST { throw ArchiveFailure.reason("The name is now in use. Review the destination again.") }
+            throw NSError(domain:NSPOSIXErrorDomain,code:Int(errno))
+        }
+        return target
     }
 }

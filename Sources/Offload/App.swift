@@ -3,11 +3,11 @@ import QuickLook
 import Charts
 import OffloadCore
 
-private func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount:n,countStyle:.file) }
+func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount:n,countStyle:.file) }
 enum SectionName: String, CaseIterable, Identifiable {
-    case overview = "Overview", explorer = "Storage Explorer", projects = "Music Projects", media = "Media Library", review = "Installer Review", duplicates = "Duplicates", cloud = "Cloud Archive"
+    case overview = "Overview", analysis = "Smart Storage", explorer = "Storage Explorer", projects = "Music Projects", media = "Media Library", review = "Installer Review", duplicates = "Duplicates", cloud = "Cloud Archive"
     var id: Self { self }
-    var icon: String { switch self { case .overview: "chart.bar"; case .explorer: "internaldrive"; case .projects: "pianokeys"; case .media: "photo.on.rectangle"; case .review: "shippingbox"; case .duplicates: "square.on.square"; case .cloud: "icloud" } }
+    var icon: String { switch self { case .overview: "chart.bar"; case .analysis: "chart.bar.xaxis"; case .explorer: "internaldrive"; case .projects: "pianokeys"; case .media: "photo.on.rectangle"; case .review: "shippingbox"; case .duplicates: "square.on.square"; case .cloud: "icloud" } }
 }
 struct OffloadApp: App {
     var body: some Scene { WindowGroup("Offload") { Workspace() }.defaultSize(width:1040,height:680) }
@@ -15,6 +15,7 @@ struct OffloadApp: App {
 struct Workspace: View {
     @State private var root: URL?
     @State private var snapshot: Snapshot?
+    @State private var survey: ApplicationSurvey?
     @State private var page: SectionName? = .overview
     @State private var query = ""
     @State private var message = ""
@@ -56,12 +57,16 @@ struct Workspace: View {
         } detail: {
             VStack(alignment:.leading,spacing:16) {
                 Text(page?.rawValue ?? "Overview").font(.largeTitle.bold())
-                if page == .cloud { CloudView() } else if let snapshot {
+                if page == .cloud { CloudView() }
+                else if page == .analysis {
+                    StorageDashboard(root: root, snapshot: snapshot, survey: $survey).id(snapshot?.date)
+                } else if let snapshot {
                     Text(root?.path ?? "").foregroundStyle(.secondary).textSelection(.enabled)
                     if page == .overview {
                         let groups = Dictionary(grouping:snapshot.entries,by: \.category).mapValues { $0.reduce(Int64(0)) { $0 + $1.size } }
                         let candidates = snapshot.entries.filter { $0.advice.hasPrefix("Archive candidate") }
                         ScrollView { VStack(alignment:.leading,spacing:14) {
+                        Button("Explore large folders and app caches", systemImage: "chart.bar.xaxis") { page = .analysis }
                         if !candidates.isEmpty {
                             Button("Review \(candidates.count) older media files for archival?") { reviewOnly = true; category = ""; query = ""; page = .explorer }
                         }

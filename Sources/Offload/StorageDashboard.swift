@@ -1,0 +1,140 @@
+import SwiftUI
+import OffloadCore
+
+struct StorageDashboard: View {
+    let root: URL?
+    let snapshot: Snapshot?
+    @Binding var survey: ApplicationSurvey?
+    @State private var trail: [URL] = []
+    @State private var breakdown: FolderBreakdown?
+    @State private var scanning = false
+    @State private var failure: String?
+    @State private var tab = Tab.folders
+
+    private enum Tab: String, CaseIterable {
+        case folders = "Folders", apps = "Apps & caches", review = "Review"
+    }
+    private var folder: URL? { trail.last ?? root }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("Analysis", selection: $tab) {
+                ForEach(Tab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden()
+            if let failure { Text(failure).foregroundStyle(.red) }
+            if tab != .folders { surveyControls }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    switch tab {
+                    case .folders: folderChart
+                    case .apps:
+                        if let survey { ranking(survey.locations) }
+                    case .review: recommendations
+                    }
+                }.padding(4)
+            }.id(tab)
+            Text("Read-only • Bars compare logical sizes with the largest item in each list.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .task(id: folder) {
+            breakdown = nil
+            guard let snapshot, let folder else { return }
+            let task = Task.detached(priority: .utility) { try FolderBreakdown(snapshot: snapshot, folder: folder) }
+            do {
+                let result = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+                if !Task.isCancelled { breakdown = result }
+            } catch { if !Task.isCancelled { failure = error.localizedDescription } }
+        }
+        .task(id: scanning) {
+            guard scanning else { return }
+            let task = Task.detached(priority: .utility) { try ApplicationSurvey.scan() }
+            do {
+                let result = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+                if !Task.isCancelled { survey = result }
+            } catch { if !Task.isCancelled { failure = error.localizedDescription } }
+            if !Task.isCancelled { scanning = false }
+        }
+    }
+
+    private var surveyControls: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("Mac app storage", systemImage: "app.badge").font(.headline)
+                    Spacer()
+                    if scanning { ProgressView().controlSize(.small) }
+                    Button(scanning ? "Cancel" : (survey == nil ? "Scan app storage" : "Refresh app storage")) {
+                        failure = nil
+                        scanning.toggle()
+                    }
+                }
+                Text("Separate from your selected folder. Checks Applications, user caches, npm, Xcode build data and VS Code/Cursor workspace storage. Only totals are kept, in memory.")
+                    .font(.callout).foregroundStyle(.secondary)
+                if let survey {
+                    Text("\(survey.locations.count) locations · \(survey.skipped) skipped or inaccessible")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }.padding(6)
+        }
+    }
+
+    @ViewBuilder private var folderChart: some View {
+        if let snapshot, let folder {
+            HStack {
+                Button("Up", systemImage: "arrow.up") { trail.removeLast() }.disabled(trail.isEmpty)
+                Text(folder.path).lineLimit(1).truncationMode(.middle).help(folder.path)
+                Spacer()
+                if let breakdown { Text(bytes(breakdown.bytes)).font(.headline) }
+            }
+            Text("Indexed files only · \(snapshot.skipped) skipped or inaccessible in scan · \(snapshot.date.formatted())")
+                .font(.caption).foregroundStyle(.secondary)
+            if let breakdown { ranking(breakdown.groups) } else { ProgressView() }
+        } else {
+            ContentUnavailableView("Choose a folder or scan this Mac", systemImage: "folder")
+        }
+    }
+
+    @ViewBuilder private var recommendations: some View {
+        if let survey {
+            Text("Potential cache savings: \(bytes(survey.estimatedBytes))").font(.title2.bold())
+            Text("Allocated bytes in known package caches with one link. APFS sharing can reduce actual savings. Nothing is deleted.")
+                .foregroundStyle(.secondary)
+            ranking(survey.locations.filter { $0.kind != .application && $0.kind != .cache })
+        }
+        if let breakdown, let folder {
+            Text("Old temporary files · review only").font(.headline)
+            Text(folder.path).font(.caption).foregroundStyle(.secondary)
+            ranking(breakdown.temporary)
+        }
+    }
+
+    @ViewBuilder private func ranking(_ groups: [StorageUsage]) -> some View {
+        if groups.isEmpty { Text("No matching items found.").foregroundStyle(.secondary) }
+        ForEach(groups) { item in
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(item.url.path).font(.caption).textSelection(.enabled)
+                    Text(item.kind.explanation)
+                    if item.estimatedBytes > 0 { Text("Potential savings: \(bytes(item.estimatedBytes))").foregroundStyle(.teal) }
+                    HStack {
+                        if item.kind == .folder {
+                            Button("Open breakdown") { trail.append(item.url) }
+                        }
+                        Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
+            } label: {
+                VStack(spacing: 6) {
+                    HStack {
+                        Text(item.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text("\(item.count) files").font(.caption).foregroundStyle(.secondary)
+                        Text(bytes(item.bytes)).monospacedDigit()
+                    }
+                    ProgressView(value: Double(item.bytes), total: Double(max(1, groups.first?.bytes ?? 0)))
+                        .tint(item.estimatedBytes > 0 ? Color.teal : Color.accentColor).accessibilityHidden(true)
+                }.contentShape(Rectangle())
+            }.padding(10).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+}
