@@ -6,7 +6,7 @@ Run from the repository root:
 
     swift test
 
-At plan creation the command passed all six Swift Testing tests on Apple Silicon. The output also prints an XCTest summary of zero cases because the current tests use Swift Testing.
+At plan creation the command passed six Swift Testing tests on Apple Silicon. After fetching the two implementation commits, the release app target builds, but swift test currently fails at compile time in ArchiveTests.swift. Add try to the throwing RestoreDestination.saved call nested in #require, then rerun the complete suite. The output also prints an XCTest summary of zero cases because the current tests use Swift Testing.
 
 ## Test rules
 
@@ -35,7 +35,7 @@ Use a disposable project containing nested files, notes and empty directories. C
 
 Inject partial upload, process interruption, token/session expiry, quota failure, source mutation, digest mismatch, corrupt manifest, missing remote object, restore cancellation and destination conflict. Confirm originals are unchanged for every failed operation.
 
-Existing coverage includes successful simulated round trip, traversal rejection, source mutation, failed upload, checksum mismatch, restore conflict, resumable byte offset and token refresh. Expand coverage as phases land.
+Existing coverage includes successful simulated round trip, traversal rejection, source mutation, failed upload, checksum mismatch, restore conflict, resumable byte offset, token refresh, recovery catalog behavior, restore planning, storage analysis, and transfer queue behavior. Expand coverage as phases land.
 
 ## Live Google Drive acceptance
 
