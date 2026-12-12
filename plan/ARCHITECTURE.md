@@ -80,3 +80,9 @@ Current backup covers ordinary file bytes, hierarchy and selected timestamps. Re
 ## Removal safety gate
 
 This plan does not authorize cleanup. A later proposal must require explicit approval, confirm the remote object by Drive ID, verify uploaded bytes and manifest, recheck source identity/digest immediately before action, validate dependency completeness, reject open/protected/provider-managed paths, move to native Trash, never empty Trash, and support crash-safe recovery. Every condition must be independently tested before any eligibility state is exposed.
+
+## Guided recommendation and Drive organization plan
+
+See [GUIDED_STORAGE_PLAN.md](GUIDED_STORAGE_PLAN.md) for the user journey, Google scope gate, confidence rules and phased acceptance criteria. Persist a reviewed plan against the exact inventory snapshot and item identities. For Drive moves, journal each file ID, previous parent IDs, desired parent ID, result, approval and undo status. A batch is a sequence of individual Drive operations, not an atomic API transaction. Revalidate permissions and current parents before each move. Never include remote deletion.
+
+Local retention recommendations link project/version groups to dependency evidence and cloud verification receipts. A local Trash decision is separate from Drive approval and must meet the cleanup gate above. Age or a filename is insufficient evidence by itself.

@@ -10,10 +10,12 @@ Local cleanup is not part of this delivery and stays disabled. Archiving a verif
 
 1. Repair packaged-app Keychain continuity and clear account status.
 2. Make scanning, indexing, cancellation and progress reliable at whole-volume scale.
-3. Make cloud operations and manifest recovery crash-safe and observable.
-4. Improve review UX, storage estimates and accessibility.
+3. Guide users from discoveries to ready-to-review storage actions.
+4. Make cloud operations and manifest recovery crash-safe and observable.
 5. Add music-production dependency discovery and workflows.
 6. Add user-controlled maintenance and automation.
+
+The guided review, Drive reorganization and local version-retention experience is specified in [GUIDED_STORAGE_PLAN.md](GUIDED_STORAGE_PLAN.md). It requires explicit Drive scope decisions and separate approval for any local move to Trash.
 
 ## Phase 0 — Reproducible development
 

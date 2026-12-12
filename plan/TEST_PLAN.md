@@ -21,6 +21,12 @@ At plan creation the command passed six Swift Testing tests on Apple Silicon. Af
 
 Cover nested and empty directories, regular files, hidden files, packages, symlinks and loops, placeholders, permission-denied roots/descendants, cancellation, progress, repeat scans, failed snapshot preservation, stable volume IDs, SQLite migrations/rollback, logical/allocated sizes, APFS uncertainty, classification explanations, DAW grouping, project dependencies, search, sorting and filtering.
 
+## Guided recommendation and organization plans
+
+Test recommendations for active/recent/pinned projects, inactive projects, unverified backups, missing dependencies, old FLP revisions, alternate takes, duplicate backups and ambiguous names. Verify explanations, confidence, preselection and low-confidence review behavior. Age or a backup-like filename alone must never produce a selected local Trash action.
+
+Test Drive scope disclosure, partial-catalog state under `drive.file`, user-granted file selection, target-tree preview, parent conflicts and no writes before approval. Mock the move journal for permission loss, concurrent changes, partial application, resume and undo. Confirm that Drive IDs and content remain unchanged and no remote delete operation is used.
+
 ## OAuth and Keychain
 
 Cover PKCE and state validation, callback host/path/port, denial/malformed response, token exchange and refresh, expiry, revocation, cancellation, scope minimization, Keychain add/update/read/missing item/relaunch/disconnect and precise OSStatus errors. Check credential continuity in the packaged GUI across relaunch and packaging updates. Never use real credentials as test fixtures.
