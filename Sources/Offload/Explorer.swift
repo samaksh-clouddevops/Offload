@@ -19,6 +19,8 @@ struct Explorer: View {
     @AppStorage("thumbnailSize") private var side = 110.0
     @AppStorage("layoutRevision") private var layout = 0
     @FocusState private var searching: Bool
+    @Namespace private var fileActions
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var files = [IndexedFile]()
     @State private var projects = [String: ProjectReview]()
     @State private var loaded: Revision?
@@ -59,18 +61,11 @@ struct Explorer: View {
             if let issue { ContentUnavailableView(issue, systemImage: "exclamationmark.triangle") }
             else if !ready { ProgressView("Filtering indexed files…").frame(maxWidth: .infinity, maxHeight: .infinity) }
             else if files.isEmpty {
-                ContentUnavailableView("No matching files", systemImage: "doc.text.magnifyingglass",
-                                       description: Text("Try clearing filters or rescanning this location."))
+                emptyResults
             } else {
                 content(selection)
+                    .workspaceBar { selectionBar(selection) }
             }
-            HStack {
-                Text("\(ready ? files.count : 0) files · \(selection.rows.count) selected · \(selection.logical.map(bytes) ?? "Size unavailable")")
-                Spacer()
-                if library.catalog == nil { Text("Connect in Backups to upload.") }
-                else if let warning = library.historyWarning { Text(warning).foregroundStyle(.orange) }
-                else if library.job != nil { Text("Drive busy · See Transfers") }
-            }.font(.caption).foregroundStyle(.secondary)
         }
         .inspector(isPresented: $inspector) {
             FileInspector(selection: selection, snapshot: snapshot, root: root, folder: folder, group: route.group,
@@ -78,9 +73,22 @@ struct Explorer: View {
                           canUpload: canUpload).inspectorColumnWidth(min: 250, ideal: 290, max: 360)
         }
         .toolbar {
-            Button("Save to Google Drive…", systemImage: "icloud.and.arrow.up") { backup(selection.rows) }
-                .disabled(selection.rows.isEmpty || !canUpload)
-            Button("Inspector", systemImage: "sidebar.trailing") { inspector.toggle() }
+            ToolbarItemGroup(placement: .primaryAction) {
+                if route.page == .media {
+                    Button(grid ? "Table" : "Grid", systemImage: grid ? "list.bullet" : "square.grid.2x2") { grid.toggle() }
+                }
+                if route.page != .projects {
+                    Button("Save to Google Drive…", systemImage: "icloud.and.arrow.up") { backup(selection.rows) }
+                        .disabled(selection.rows.isEmpty || !canUpload)
+                }
+            }
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) { ToolbarSpacer(.fixed, placement: .primaryAction) }
+            #endif
+            ToolbarItem(placement: .primaryAction) {
+                Toggle("Inspector", systemImage: "sidebar.trailing", isOn: $inspector)
+                    .help(inspector ? "Hide inspector" : "Show inspector")
+            }
         }
         .focusedSceneValue(\.fileActions, FileActions(find: { searching = true }, inspector: { inspector.toggle() },
             backup: canUpload && !selection.rows.isEmpty ? { backup(selection.rows) } : nil,
@@ -92,6 +100,79 @@ struct Explorer: View {
         }
         .task(id: current) { await load(current) }
         .onChange(of: layout) { columns = TableColumnCustomization<IndexedFile>(); inspector = false; grid = true }
+    }
+
+    private var emptyResults: some View {
+        ContentUnavailableView {
+            Label(snapshot.entries.isEmpty ? "No files in this scan" : "No matching files",
+                  systemImage: "doc.text.magnifyingglass")
+        } description: {
+            if snapshot.entries.isEmpty {
+                Text("Try another folder with Choose Folder (⌘O), or rescan if you’ve added files.")
+            } else if !route.query.text.isEmpty {
+                Text("Clear the search to keep your current filters and folder.")
+            } else {
+                Text("Try a different filter or look through all the files from this scan.")
+            }
+        } actions: {
+            if snapshot.entries.isEmpty {
+                Button("Rescan", action: refresh).disabled(!canRefresh)
+            } else if !route.query.text.isEmpty {
+                Button("Clear Search") { route.query.text = "" }
+            } else {
+                Button("Show All Scanned Files") { visit(WorkspaceRoute(page: .explorer)) }
+            }
+        }
+    }
+
+    private func selectionBar(_ selection: FileSelection) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                selectionSummary(selection).font(.callout).workspaceCapsule("summary", in: fileActions)
+                nextActions(selection)
+            }.workspaceGlassGroup()
+            VStack(spacing: 8) {
+                selectionSummary(selection).font(.caption).multilineTextAlignment(.center)
+                HStack(spacing: 10) { nextActions(selection) }
+                    .labelStyle(.iconOnly).workspaceGlassGroup()
+            }
+        }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: min(2, selection.rows.count))
+    }
+
+    @ViewBuilder private func selectionSummary(_ selection: FileSelection) -> some View {
+        if route.page == .projects {
+            Text("Open a project to check its sessions and related files.")
+        } else if selection.rows.isEmpty {
+            Text("\(files.count) \(files.count == 1 ? "file" : "files") · Select a file, then press Space to preview.")
+        } else {
+            Text("\(selection.rows.count) selected · \(selection.logical.map(bytes) ?? "Size unavailable")")
+                .fontWeight(.medium).monospacedDigit()
+        }
+    }
+
+    @ViewBuilder private func nextActions(_ selection: FileSelection) -> some View {
+        if selection.rows.count == 1, let file = selection.rows.first {
+            Button { preview(file.entry) } label: {
+                Label("Preview", systemImage: "eye").workspaceCapsule("preview", in: fileActions, interactive: true)
+            }.buttonStyle(.plain).help("Quick Look (Space)")
+            Button { NSWorkspace.shared.activateFileViewerSelecting([file.entry.url]) } label: {
+                Label("Show in Finder", systemImage: "folder").workspaceCapsule("finder", in: fileActions, interactive: true)
+            }.buttonStyle(.plain).help("Show in Finder")
+        }
+        if let warning = library.historyWarning {
+            Button("Check Transfers", systemImage: "exclamationmark.triangle") { visit(WorkspaceRoute(page: .transfers)) }
+                .workspaceButton().help(warning).accessibilityHint(warning)
+        } else if library.job != nil {
+            Button("View Transfers") { visit(WorkspaceRoute(page: .transfers)) }.workspaceButton()
+        } else if library.catalog == nil {
+            Button("Set Up Backups") { visit(WorkspaceRoute(page: .cloud)) }.workspaceButton()
+                .help("Open Backups to connect Google Drive. Nothing is uploaded.")
+        } else if !selection.rows.isEmpty {
+            Button("Review Backup…", systemImage: "icloud.and.arrow.up") { backup(selection.rows) }
+                .workspaceButton(prominent: true).disabled(!canUpload)
+                .help("Check the selected files and destination before you upload.")
+        }
     }
 
     private func load(_ current: Revision) async {
@@ -142,6 +223,11 @@ struct Explorer: View {
                 Text(group.folder).lineLimit(1).truncationMode(.middle)
                 Button("Show All Files") { visit(WorkspaceRoute(page: .explorer)) }
             }
+        } else if route.page == .explorer && !route.query.kinds.isEmpty {
+            HStack {
+                Text(route.query.kinds.sorted().joined(separator: ", ")).font(.headline).lineLimit(1)
+                Button("Show All Files") { visit(WorkspaceRoute(page: .explorer)) }
+            }
         }
         if let folder {
             HStack {
@@ -156,16 +242,15 @@ struct Explorer: View {
             TextField("Search indexed paths", text: $route.query.text).focused($searching).textFieldStyle(.roundedBorder)
             FileFilters(query: $route.query)
             if showingGrid { Slider(value: $side, in: 72...180, step: 12).frame(width: 100).accessibilityLabel("Thumbnail size") }
-            if route.page == .media {
-                Button(grid ? "Table" : "Grid", systemImage: grid ? "list.bullet" : "square.grid.2x2") { grid.toggle() }
-            }
             Menu("More") {
                 Button("Choose Files or Folders…") { upload = BackupSelection.choose() }.disabled(!canUpload)
                 Button("Check Backups") { library.verify(library.catalog?.versions ?? []) }
                     .disabled(library.catalog?.versions.isEmpty != false || library.job != nil)
             }.fixedSize()
         }
-        if !revision.reliable { Text("Current account coverage unavailable. Pin and check filters use known records only.").font(.caption) }
+        if library.catalog != nil && !revision.reliable {
+            Text("Backup information may be out of date. Refresh it in Backups.").font(.caption)
+        }
     }
 
     @ViewBuilder private func content(_ selection: FileSelection) -> some View {

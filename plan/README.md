@@ -5,6 +5,7 @@ These documents are the implementation handoff for the Offload repository. They 
 ## Documents
 
 - [Product roadmap](ROADMAP.md) defines scope, priority, delivery phases and exit criteria.
+- [Next implementation plan](NEXT_IMPLEMENTATION.md) separates parallel scan and project work from build fixes, then sequences duplicate review, index updates and scheduled transfer preferences.
 - [Architecture and data model](ARCHITECTURE.md) defines module boundaries, persistence, state transitions, credential handling and safety requirements.
 - [Verification plan](TEST_PLAN.md) defines automated tests, live Drive checks and release gates.
 - [Guided storage decisions](GUIDED_STORAGE_PLAN.md) defines the user journey for Drive archive candidates, Drive organization previews and local project-version review.

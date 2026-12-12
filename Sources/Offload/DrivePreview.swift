@@ -61,10 +61,10 @@ struct DrivePreview: View {
             HStack {
                 if working {
                     ProgressView().controlSize(.small)
-                    Button("Stop") { library.job?.cancel() }
+                    Button("Stop") { library.job?.cancel() }.workspaceButton()
                 } else if library.job != nil { Text("Waiting for another cloud operation.") }
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).disabled(working)
+                Button("Done") { dismiss() }.workspaceButton().keyboardShortcut(.cancelAction).disabled(working)
             }
         }.padding(20).frame(minWidth: 620, idealWidth: 780, minHeight: 480, idealHeight: 600)
         .interactiveDismissDisabled(working)
@@ -99,7 +99,7 @@ struct DrivePreview: View {
         if let preview {
             OrganizationRows(preview: preview, choices: $choices).disabled(working)
             HStack {
-                Button("Change Selection") { self.preview = nil; choices = [:] }.disabled(working)
+                Button("Change Selection") { self.preview = nil; choices = [:] }.workspaceButton().disabled(working)
                 Spacer()
                 Button("Apply Selected (\(choices.count))…") { pending = .apply(preview, choices) }
                     .disabled(blocked || choices.isEmpty || preview.unavailable != 0 ||
@@ -113,7 +113,7 @@ struct DrivePreview: View {
             }
             Text("Paste authorized Drive links, IDs or a Google Picker result (up to 100 items)").font(.headline)
             TextEditor(text: $input).accessibilityLabel("Drive selection").disabled(working)
-            Button("Preview Selection") { loadSelection() }.disabled(input.isEmpty || library.job != nil)
+            Button("Preview Selection") { loadSelection() }.workspaceButton(prominent: true).disabled(input.isEmpty || library.job != nil)
         }
     }
 

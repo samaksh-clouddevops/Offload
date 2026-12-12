@@ -86,13 +86,18 @@ struct BackupReview: View {
     @State private var progress: InspectionProgress?
     @State private var elapsed: TimeInterval?
     @State private var confirming = false
+    @State private var finalReview = false
     @State private var locations = [String: BackupLocation]()
     @State private var cancelled = false
     private let library = CloudLibrary.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(selection.automatic ? "Automatically Back Up" : "Save to Google Drive").font(.title2.bold())
+            Label(selection.automatic ? "Automatically Back Up" : "Save to Google Drive", systemImage: "icloud.and.arrow.up")
+                .font(.title2.bold())
+            Text(finalReview ? "2 of 2 · Confirm what goes to Drive" : "1 of 2 · Check files and choose destinations")
+                .font(.headline).foregroundStyle(.secondary)
+            ComparisonBar(fraction: finalReview ? 1 : 0.5, tint: .teal)
             if let guided = selection.guided {
                 Text(guided.group.explanation).foregroundStyle(.secondary)
                 Text("\(guided.entries.count) selected · Offload managed backups · Keep local originals")
@@ -100,35 +105,48 @@ struct BackupReview: View {
             ScrollView {
             VStack(alignment: .leading, spacing: 10) {
             if let batch {
-                Text("\(batch.label) · \(batch.items.count) items · \(bytes(batch.bytes))").font(.headline)
-                Text("Google storage available: \(batch.available.map(bytes) ?? "Unknown")")
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(batch.label, systemImage: "person.crop.circle").font(.headline)
+                    Text("\(batch.items.count) items · \(bytes(batch.bytes)) · \(batch.skipped.count) skipped")
+                    Text("Google storage available: \(batch.available.map(bytes) ?? "Unknown")").foregroundStyle(.secondary)
+                }.padding(14).guideSurface()
                 if let elapsed { Text("Reviewed in \(elapsed, specifier: "%.1f") seconds").font(.caption) }
                 if let available = batch.available, available < batch.bytes {
                     Text("The selection exceeds available storage. New versions may fail. Verified unchanged items need no new upload.").foregroundStyle(.orange)
                 }
-                Menu("Set destination for all…") {
-                    ForEach(BackupLocation.allCases, id: \.self) { location in
-                        Button(location.rawValue) { for item in batch.items { locations[item.id] = location } }
+                if !finalReview {
+                    Menu("Set destination for all…") {
+                        ForEach(BackupLocation.allCases, id: \.self) { location in
+                            Button(location.rawValue) { for item in batch.items { locations[item.id] = location } }
+                        }
                     }
-                }.disabled(confirming)
+                }
                 Text("New versions go into managed folders under the chosen destination. Changing it may require another upload. Existing backups stay in place.").font(.caption)
                 List {
                     ForEach(batch.items) { item in
                         VStack(alignment: .leading) {
                             Text(item.id).lineLimit(2).truncationMode(.middle)
                             Text("\(item.files) files · \(bytes(item.bytes))").font(.caption)
-                            Picker("Destination", selection: Binding(get: { locations[item.id] ?? .standard },
-                                set: { locations[item.id] = $0 })) {
-                                ForEach(BackupLocation.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                            }.disabled(confirming)
+                            if finalReview {
+                                Label((locations[item.id] ?? .standard).rawValue, systemImage: "arrow.right.to.line")
+                            } else {
+                                Picker("Destination", selection: Binding(get: { locations[item.id] ?? .standard },
+                                    set: { locations[item.id] = $0 })) {
+                                    ForEach(BackupLocation.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                                }
+                            }
                         }
                     }
                     ForEach(batch.skipped, id: \.self) { Text("Skipped: " + $0).foregroundStyle(.orange) }
                 }.frame(minHeight: 155, idealHeight: 200)
                 Text("\(selection.urls.count) selected roots · \(batch.items.reduce(0) { $0 + $1.files }) files · \(batch.skipped.count) skipped. Originals stay on this Mac.")
                 if selection.automatic {
-                    Picker("Check while Offload is running", selection: $minutes) {
-                        Text("Every 15 minutes").tag(15); Text("Hourly").tag(60); Text("Daily").tag(1440)
+                    if finalReview {
+                        Text("Check every \(minutes) minutes while Offload is running.").font(.headline)
+                    } else {
+                        Picker("Check while Offload is running", selection: $minutes) {
+                            Text("Every 15 minutes").tag(15); Text("Hourly").tag(60); Text("Daily").tag(1440)
+                        }
                     }
                     Text("Start now and upload future stable changes, including new hidden files. Keep exports outside this folder. Pause or stop in Transfers. No deletion sync.")
                 }
@@ -143,26 +161,32 @@ struct BackupReview: View {
             Text("Folders include hidden files and empty folders. Nested selections count once. Links and cloud-managed items block the containing selection. Extended attributes, permissions, external samples, plugins and licenses require separate backup.")
                 .foregroundStyle(.secondary).font(.callout)
             if !issue.isEmpty { Text(issue).foregroundStyle(.orange) }
+            if let warning = library.historyWarning { Text(warning).foregroundStyle(.orange) }
             }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            Divider()
-            HStack {
-                Button("Cancel") { cancelled = true; dismiss() }.keyboardShortcut(.cancelAction)
+            if confirming { ProgressView("Rechecking selection…").controlSize(.small) }
+            HStack(spacing: 10) {
+                Button("Cancel") { cancelled = true; dismiss() }.workspaceButton().keyboardShortcut(.cancelAction)
+                if finalReview { Button("Back") { finalReview = false }.workspaceButton().disabled(confirming) }
                 Spacer()
-                if confirming { ProgressView("Rechecking selection…").controlSize(.small) }
-                Button(selection.automatic ? "Enable Automatic Backup" : "Save to Google Drive") {
-                    confirming = true
-                }.disabled(confirming || batch?.items.isEmpty != false || batch?.account != library.catalog?.accountKey || library.job != nil)
-            }
+                Group {
+                    if finalReview {
+                        Button(selection.automatic ? "Enable Automatic Backup" : "Save to Google Drive") { confirming = true }
+                    } else {
+                        Button("Review Backup…") { finalReview = true }
+                    }
+                }.workspaceButton(prominent: true)
+                    .disabled(confirming || batch?.items.isEmpty != false || batch?.account != library.catalog?.accountKey || library.job != nil || library.historyWarning != nil)
+            }.workspaceGlassGroup()
         }.padding(24).frame(minWidth: 510, idealWidth: 570, minHeight: 360, idealHeight: 525)
         .task(id: confirming) {
-            guard confirming, let batch else { return }
+            guard confirming, finalReview, let batch else { return }
             defer { confirming = false }
             do {
                 let reviewed = locations
                 let approvals = try await selection.guided?.approve(batch, scope: selection.scope, locations: reviewed, library: library)
                 try Task.checkCancellation()
-                guard !cancelled, library.job == nil else { return }
+                guard !cancelled, library.job == nil, library.historyWarning == nil else { return }
                 guard reviewed == locations else { throw GuidedSelection.Changed() }
                 try library.enqueue(batch, minutes: selection.automatic ? minutes : nil, approvals: approvals, locations: reviewed)
                 dismiss()

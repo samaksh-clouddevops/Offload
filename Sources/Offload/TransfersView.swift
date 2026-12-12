@@ -1,8 +1,10 @@
 import SwiftUI
+import Charts
 import OffloadCore
 
 struct TransfersView: View {
     private let library = CloudLibrary.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var review: SaveReviewRequest?
     @State private var exclusions: BackupSchedule?
     @State private var confirmReset = false
@@ -20,9 +22,24 @@ struct TransfersView: View {
 
     var body: some View {
         VStack(alignment: .leading) {
-            Text(library.catalog?.accountLabel ?? "Sign in through Backups to view this account’s transfers.")
-            Text("Uploads resume from Drive’s acknowledged offset. Downloads restart after a fresh destination review.")
-                .font(.caption).foregroundStyle(.secondary)
+            let lanes = Dictionary(grouping: library.transfers.reversed(), by: Lane.init)
+            VStack(alignment: .leading, spacing: 8) {
+                Label(library.catalog?.accountLabel ?? "Sign in through Backups to view this account’s transfers.",
+                      systemImage: "arrow.up.arrow.down.circle").font(.headline)
+                if !lanes.isEmpty {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), alignment: .leading)], alignment: .leading) {
+                        ForEach([Lane.active, .queued, .attention], id: \.self) { lane in
+                            let count = lanes[lane]?.count ?? 0
+                            Text("\(count) \(lane.rawValue)").font(.callout.bold()).monospacedDigit()
+                                .foregroundStyle(lane == .attention && count > 0 ? Color.orange : Color.primary)
+                                .contentTransition(reduceMotion ? .identity : .numericText())
+                                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: count)
+                        }
+                    }
+                }
+                Text("Uploads resume from Drive’s acknowledged offset. Downloads restart after a fresh destination review.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.padding(14).guideSurface()
             if !library.status.isEmpty { Text(library.status).foregroundStyle(.secondary) }
             historyControls
             List {
@@ -37,19 +54,21 @@ struct TransfersView: View {
                                 Text(rule.note).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button("Review Exclusions…") { exclusions = rule }.disabled(library.job != nil)
-                            Button(rule.paused ? "Resume" : "Pause") { library.editRule(rule, remove: false) }
-                            Button("Stop") { library.editRule(rule, remove: true) }
+                            WorkspaceActionGroup {
+                                Button("Review Exclusions…") { exclusions = rule }.workspaceButton().disabled(library.job != nil)
+                                Button(rule.paused ? "Resume" : "Pause") { library.editRule(rule, remove: false) }.workspaceButton()
+                                Button("Stop") { library.editRule(rule, remove: true) }.workspaceButton()
+                            }.controlSize(.small)
                         }
                     }
                 }
                 if library.transfers.isEmpty { Text("No transfers yet.") }
                 ForEach(Lane.allCases, id: \.self) { lane in
-                    let jobs = library.transfers.reversed().filter { Lane($0) == lane }
-                    if !jobs.isEmpty { Section(lane.rawValue) {
+                    if let jobs = lanes[lane] { Section(lane.rawValue) {
                     ForEach(jobs) { entry in
                         HStack {
                             Image(systemName: entry.upload ? "icloud.and.arrow.up" : "icloud.and.arrow.down")
+                                .font(.title2).foregroundStyle(entry.upload ? Color.teal : Color.blue)
                                 .accessibilityLabel(entry.upload ? "Upload" : "Download")
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(entry.target).lineLimit(1).truncationMode(.middle).help(entry.target)
@@ -60,14 +79,25 @@ struct TransfersView: View {
                                 if let approval = entry.approval {
                                     Text("Guided backup · Approved \(approval.approved.formatted()) · Scan \(approval.scan.formatted())").font(.caption)
                                 }
-                                if entry.state.active { ProgressView(value: Double(entry.bytes), total: Double(max(1, entry.total))) }
+                                if entry.state.active {
+                                    if entry.total > 0 && entry.state == .running {
+                                        ProgressView(value: Double(entry.bytes), total: Double(entry.total))
+                                            .tint(entry.upload ? .teal : .blue)
+                                            .animation(reduceMotion ? nil : .linear(duration: 0.2), value: entry.bytes)
+                                            .accessibilityLabel("Bytes transferred")
+                                    } else {
+                                        ProgressView(entry.state.rawValue.capitalized).controlSize(.small)
+                                    }
+                                }
                                 if entry.state == .running { TransferRate(offset: entry.bytes, total: entry.total).id(entry.id) }
                                 if !entry.upload, entry.state.active, let progress = library.progress {
                                     Text("\(progress.verifiedFiles) of \(progress.totalFiles) files verified").font(.caption)
                                 }
                             }
                             Spacer()
-                            actions(entry)
+                            if lane != .history {
+                                WorkspaceActionGroup { actions(entry) }.controlSize(.small)
+                            }
                         }.padding(.vertical, 4)
                     }
                     } }
@@ -103,9 +133,9 @@ struct TransfersView: View {
                         Text("Removes cancelled jobs, completed exports and redundant completed records. Keeps version associations, pending work, repairs, pins and schedules. Files and backups are untouched.")
                     }
             }
-        }.disabled(library.job != nil)
+        }.workspaceButton().workspaceGlassGroup().disabled(library.job != nil)
         if let job = library.job, !library.transfers.contains(where: { $0.state.active }) {
-            Button(job.isCancelled ? "Cancelling…" : "Cancel Operation") { job.cancel() }.disabled(job.isCancelled)
+            Button(job.isCancelled ? "Cancelling…" : "Cancel Operation") { job.cancel() }.workspaceButton().disabled(job.isCancelled)
         }
     }
 
@@ -121,17 +151,19 @@ struct TransfersView: View {
                 }
             }.disabled(library.job != nil)
         } else if entry.state.active || entry.state == .queued {
-            if entry.upload { Button("Pause") { library.control(entry, .paused) } }
-            Button("Cancel") { library.control(entry, .cancelled) }
+            if entry.upload { Button("Pause", systemImage: "pause.fill") { library.control(entry, .paused) }.workspaceButton() }
+            Button("Cancel") { library.control(entry, .cancelled) }.workspaceButton()
         } else if entry.state != .complete && entry.state != .cancelled {
             if entry.approval != nil && entry.state == .waiting {
                 Text("Review again in Recommendations").font(.caption)
             } else if entry.upload {
                 Button(entry.state == .paused ? "Resume" : "Retry") { library.control(entry, .queued) }
+                    .workspaceButton(prominent: true)
             } else if let item = library.item(entry.version) {
-                Button("Review and Retry…") { review = SaveReviewRequest(item, interrupted: entry) }.disabled(library.job != nil)
+                Button("Review and Retry…") { review = SaveReviewRequest(item, interrupted: entry) }
+                    .workspaceButton(prominent: true).disabled(library.job != nil)
             }
-            Button("Cancel") { library.control(entry, .cancelled) }
+            Button("Cancel") { library.control(entry, .cancelled) }.workspaceButton()
         }
     }
 }
@@ -143,11 +175,25 @@ private struct TransferRate: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            Group {
+            HStack(spacing: 10) {
+                let rates = samples.rates
+                if rates.count >= 2 {
+                    Chart(rates.indices, id: \.self) { index in
+                        BarMark(x: .value("Sample", index + 1), y: .value("Bytes per second", rates[index]))
+                            .foregroundStyle(Color.teal.gradient).cornerRadius(2)
+                    }.chartXAxis(.hidden).chartYAxis(.hidden).frame(width: 76, height: 26)
+                        .accessibilityLabel("Recent transfer rates in bytes per second")
+                }
                 if let speed = samples.speed, offset < total {
-                    Text("\(bytes(Int64(speed))) / s · about \(Int(ceil(Double(total - offset) / speed))) s left for bytes")
+                    let seconds = ceil(Double(total - offset) / speed)
+                    Text("\(bytes(Int64(speed))) / s · about \(seconds, specifier: "%.0f") s left for bytes")
                         .font(.caption).monospacedDigit()
-                } else { Color.clear.frame(height: 0) }
+                } else if offset < total {
+                    Text(rates.count < 3 ? "Measuring speed…" : "No steady speed yet")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("Waiting for confirmation…").font(.caption).foregroundStyle(.secondary)
+                }
             }.onChange(of: context.date, initial: true) {
                 samples.record(offset, at: ProcessInfo.processInfo.systemUptime)
             }

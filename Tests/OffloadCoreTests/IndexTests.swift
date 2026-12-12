@@ -15,8 +15,27 @@ import Foundation
     #expect(snapshot.entries.count == 2)
     #expect(snapshot.entries.allSatisfy { $0.project == $0.url.deletingLastPathComponent().path })
     let db = Index(path:root.appendingPathComponent("index.sqlite").path)
-    try await db.save(snapshot,root:music)
+    let saved = try await db.save(snapshot,root:music)
     #expect(try await db.load(music)?.entries == snapshot.entries)
+    let file = music.appendingPathComponent("Bass.wav")
+    try Data([4, 5]).write(to: file)
+    let next = try Scanner.scan(music)
+    let updated = try await db.save(next, root: music)
+    if saved.history != nil {
+        #expect(updated.history?.points.map(\.bytes) == [3, 5])
+        #expect(updated.history?.change == nil) // The loop was skipped on both passes.
+    }
+    let old = Snapshot(entries: [], skipped: 0, date: .distantPast)
+    await #expect(throws: Index.OutdatedScan.self) { try await db.save(old, root: music) }
+    let interrupted = Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        return try await db.save(Snapshot(entries: [], skipped: 0, date: .distantFuture), root: music)
+    }
+    await #expect(throws: CancellationError.self) { try await interrupted.value }
+    let reopened = Index(path: root.appendingPathComponent("index.sqlite").path)
+    let cached = try await reopened.load(music)
+    #expect(cached?.entries == next.entries)
+    #expect(cached?.history?.points.map(\.bytes) == updated.history?.points.map(\.bytes))
 }
 
 @Test func duplicateContentAndLinks() throws {

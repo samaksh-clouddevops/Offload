@@ -8,21 +8,32 @@ struct MediaGrid: View {
     @Binding var selected: Set<String>
     let open: (Entry) -> Void
     @State private var anchor: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: side + 24))], spacing: 12) {
                 ForEach(files) { file in
+                    let marked = selected.contains(file.id)
                     Button { select(file) } label: {
                         VStack {
                             FileThumbnail(entry: file.entry, root: root, side: side)
+                                .overlay(alignment: .topTrailing) {
+                                    if marked {
+                                        Image(systemName: "checkmark.circle.fill").font(.title2)
+                                            .symbolRenderingMode(.palette).foregroundStyle(.white, Color.accentColor)
+                                            .padding(4).accessibilityHidden(true)
+                                    }
+                                }
                             Text(file.name).lineLimit(1).truncationMode(.middle)
                             Text(bytes(file.size)).font(.caption).foregroundStyle(.secondary)
                         }.padding(8).frame(maxWidth: .infinity)
-                            .background(selected.contains(file.id) ? Color.accentColor.opacity(0.22) : .clear,
-                                        in: RoundedRectangle(cornerRadius: 9))
+                            .background(marked ? Color.accentColor.opacity(0.14) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 14))
+                            .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(marked ? Color.accentColor : .clear, lineWidth: 2) }
+                            .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: marked)
                     }.buttonStyle(.plain).help(file.id)
-                    .accessibilityAddTraits(selected.contains(file.id) ? .isSelected : [])
+                    .accessibilityAddTraits(marked ? .isSelected : [])
                     .simultaneousGesture(TapGesture(count: 2).onEnded { open(file.entry) })
                     .id(file.id)
                 }
@@ -54,54 +65,105 @@ struct ProjectLibrary: View {
 
     var body: some View {
         let groups = Dictionary(grouping: files, by: \.project)
-        Text("Folder association only. Dates and names do not establish a final version. External samples, plug-ins and licenses are not verified.")
+        Text("Open a project to compare sessions or review a folder backup. Dates and names don’t prove a final version. External samples, plug-ins and licenses are not verified.")
             .font(.callout).foregroundStyle(.secondary)
-        List(groups.keys.sorted(), id: \.self) { path in
-            if let members = groups[path], let review = reviews[path] { project(path, members, review) }
-        }.buttonStyle(.borderless)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                ForEach(groups.keys.sorted(), id: \.self) { path in
+                    if let members = groups[path], let review = reviews[path] {
+                        project(path, members, review).padding(16).guideSurface(tint: .purple)
+                    }
+                }
+            }.padding(4)
+        }
     }
 
     private func project(_ path: String, _ members: [IndexedFile], _ review: ProjectReview) -> some View {
         let folder = URL(fileURLWithPath: path, isDirectory: true)
-        let summary = FileSelection(visible: members, ids: Set(members.map(\.id)))
-        let changed = members.compactMap(\.entry.modified).max()?.formatted() ?? "Unknown"
         let matches = Set(members.map(\.id))
+        let summary = FileSelection(visible: members, ids: matches)
+        let changed = members.compactMap(\.entry.modified).max()?.formatted() ?? "Unknown"
         let sessions = review.sessions.filter { matches.contains($0.id) }
         return DisclosureGroup {
-            Text(path).textSelection(.enabled)
+          VStack(alignment: .leading, spacing: 10) {
+            Divider()
+            Text(path).textSelection(.enabled).foregroundStyle(.secondary)
             Text("Whole indexed project: \(review.sessions.count) sessions · \(review.audio) audio files · \(review.otherAssets) other assets")
             if review.pinned { Label("Keep local · contains a pinned item", systemImage: "pin") }
             if review.conflicting { Label("Compare changed backup contents first", systemImage: "exclamationmark.triangle") }
             if review.audio == 0 { Text("No indexed audio found. External or missing samples cannot be ruled out.") }
-            HStack {
-                Button("Inspect Matching Members") {
+            WorkspaceActionGroup {
+                Button("Inspect Matching Files") {
                     var route = WorkspaceRoute(page: .explorer)
-                    route.query.members = Set(members.map(\.id)); route.query.folder = folder
+                    route.query.members = matches; route.query.folder = folder
                     route.projectScope = path
                     visit(route)
+                }.workspaceButton(prominent: true)
+                if CloudLibrary.shared.catalog == nil {
+                    Button("Connect Google Drive…") { visit(WorkspaceRoute(page: .cloud)) }.workspaceButton()
+                } else {
+                    Button("Back Up Entire Folder…") { upload = BackupSelection(urls: [folder], scope: root, location: .music) }
+                        .workspaceButton().disabled(!canUpload)
                 }
-                Button("Back Up Entire Folder…") { upload = BackupSelection(urls: [folder], scope: root, location: .music) }.disabled(!canUpload)
             }
             Text("Folder backup includes unfiltered and hidden files. Keep the local project until dependencies are checked.").font(.caption)
-            if !sessions.isEmpty { Text("Related sessions · newest modification first").font(.headline) }
-            ForEach(sessions) { file in
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text(file.name).help(file.id)
-                        Text(review.assessment(file)).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Text(file.entry.modified?.formatted() ?? "Unknown")
-                    Spacer(); Text(bytes(file.size)); Text(file.backup)
-                    Button("Quick Look") { preview(file.entry) }
-                }
+            if sessions.isEmpty {
+                Text(review.sessions.isEmpty ? "No individual session files indexed in this folder." : "No sessions match your filters. Clear filters to see the timeline.")
+            } else {
+                Text("Matching sessions · newest modification first").font(.headline)
+                ForEach(sessions) { file in session(file, review) }
             }
+          }.padding(.top, 6).frame(maxWidth: .infinity, alignment: .leading)
         } label: {
-            VStack(alignment: .leading) {
-                Label(folder.lastPathComponent, systemImage: "pianokeys").font(.headline)
-                Text("\(daw(folder, sessions)) · \(members.count) matching files · \(summary.logical.map(bytes) ?? "Unknown size") · \(summary.verified) verified")
-                Text("Latest known change: \(changed)").foregroundStyle(.secondary)
+            HStack(spacing: 14) {
+                projectArtwork(folder, review)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(folder.lastPathComponent).font(.title3.bold()).lineLimit(1).truncationMode(.middle).help(path)
+                    Text("\(daw(folder, review.sessions)) · \(members.count) matching files · \(summary.logical.map(bytes) ?? "Unknown size")")
+                    Text("Last matching change: \(changed)").font(.callout).foregroundStyle(.secondary)
+                    Text("\(summary.verified) of \(members.count) matching files verified").font(.caption)
+                    if summary.verified > 0 {
+                        ComparisonBar(fraction: Double(summary.verified) / Double(members.count), tint: .purple)
+                            .frame(maxWidth: 220)
+                    }
+                    if review.conflicting {
+                        Label("Backup differs · compare before archiving", systemImage: "exclamationmark.triangle").font(.callout)
+                    } else if review.pinned {
+                        Label("Pinned files · keep local", systemImage: "pin.fill").font(.callout)
+                    } else {
+                        Label("Check external samples and plug-ins", systemImage: "checklist").font(.callout)
+                    }
+                }
             }.padding(.vertical, 4)
         }
+    }
+
+    private func projectArtwork(_ folder: URL, _ review: ProjectReview) -> some View {
+        let format = folder.pathExtension.lowercased() == "logicx" ? "logicx" : review.sessions.first?.entry.url.pathExtension.lowercased()
+        let style: (symbol: String, color: Color) = switch format {
+        case "als": ("slider.vertical.3", .indigo)
+        case "flp": ("pianokeys", .orange)
+        case "logicx": ("waveform", .blue)
+        default: ("music.note.list", .purple)
+        }
+        return Image(systemName: style.symbol).font(.title).foregroundStyle(.white)
+            .frame(width: 60, height: 60).background(style.color.gradient, in: RoundedRectangle(cornerRadius: 16))
+            .accessibilityHidden(true)
+    }
+
+    private func session(_ file: IndexedFile, _ review: ProjectReview) -> some View {
+        HStack(spacing: 12) {
+            Rectangle().fill(Color.purple.opacity(0.3)).frame(width: 2)
+                .overlay { Circle().fill(Color.purple).frame(width: 9, height: 9) }.accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(file.entry.modified?.formatted() ?? "Unknown date").font(.caption).monospacedDigit()
+                Text(file.name).font(.headline).lineLimit(1).truncationMode(.middle).help(file.id)
+                Text("\(bytes(file.size)) · \(file.backup)").font(.callout)
+                Text(review.assessment(file)).font(.caption).foregroundStyle(.secondary)
+            }.padding(.vertical, 4)
+            Spacer()
+            Button("Quick Look") { preview(file.entry) }.workspaceButton().accessibilityLabel("Quick Look: \(file.name)")
+        }.fixedSize(horizontal: false, vertical: true)
     }
 
     private func daw(_ folder: URL, _ sessions: [IndexedFile]) -> String {

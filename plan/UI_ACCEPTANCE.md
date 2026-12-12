@@ -58,6 +58,16 @@ The middle column describes proposed deterministic coverage. Add tests for extra
 
 ### First milestone: local workspace
 
+- [ ] Give a first-time user F0 and a test folder matching F1. Ask “What takes up the most space in this folder? Can you show me that file in Finder?” without naming controls. Record where they hesitate and whether they understand that nothing was uploaded or deleted.
+- [ ] From Overview, use **Choose Folder… → Scan Folder**. With F1, expect **Video** at 60% of scanned sizes, a skipped-item notice and **Explore Video**. Confirm **Preview** and **Show in Finder** target the same selected file. **Compare Folders** should open Smart Storage on Folders.
+- [ ] Click Audio in the ring. Expect 40%, 400 bytes and **Explore Audio**. Move the pointer across Video and off the ring; the target must stay Audio. Reset to Video. Use the keyboard to reach the zero-byte document card even though it has no sector. No scan, upload or navigation should occur on hover.
+- [ ] In Xcode, open the debug previews in `ScanPanel.swift` and `StorageOverview.swift` for welcome, scanning, wide and narrow states. Preview data is synthetic and navigation buttons are inert. On a Mac, test real controls separately with Xcode 26 or newer: glass controls on macOS 26+, bordered controls on 15, readable light/dark cards, no decorative motion under Reduce Motion and no mesh under Reduce Transparency or increased contrast.
+- [ ] Compare Smart Storage bars against the largest row in each list, not against total disk size. The separate backup bar must only appear with known verification evidence and a positive scanned size.
+- [ ] Hide the sidebar and switch screens with Go to. Test Back/Forward and Reduce Motion. In Smart Storage → Map & Table, compare each tile with the sortable table, including Other, Show All Groups and zero-byte groups. Use just the keyboard to reach the same folder.
+- [ ] Rescan a disposable folder after adding a file, relaunch, and compare sizes in Overview. A first scan, missing identity, a replaced folder at the same path and skipped items must not yield a false change. Check the 30-point limit, empty scans, cancelled rescans and two windows saving out of order.
+- [ ] In Music Projects filter F6 to audio only. Confirm matching-file counts change but the whole-project counts, pins, conflict warnings and folder backup scope do not. Restore all sessions and check tied dates, missing dates and Quick Look on each matching file.
+- [ ] Open Audio and confirm 300 bytes appears before 100 bytes. Search for a nonexistent name. **Clear Search** must restore only Audio in the same order; **Show All Files** must restore all four rows. Repeat inside a recommendation to confirm clearing search preserves group membership.
+- [ ] Repeat with an empty folder, zero-byte files only and tied largest categories. Expect **Choose Another Folder…**, **Browse Files** and **View Largest Files**, respectively. No empty chart or arbitrary winning category.
 - [ ] With F0, skip sign-in, choose a folder, start a scan and cancel. A cancelled first run must not show an empty successful result.
 - [ ] Complete a scan, follow a category to Explorer, sort and filter, select multiple files, check totals, narrow to one, preview and inspect. Back restores the previous view without rescanning.
 - [ ] Change roots during pending search work. Old results cannot appear under the new path. Disconnect an external test volume and verify the UI distinguishes unavailable from empty.
@@ -66,11 +76,22 @@ The middle column describes proposed deterministic coverage. Add tests for extra
 ### Connected milestone: separate simulated and live results
 
 - [ ] First use F3/F4 and the existing simulated services. Switch from account A to B while a review is open; A's selections, quota, previews and pending actions must disappear. B must not resume A's work.
+- [ ] Confirm F3 shows two backups, three versions and unknown quota. Back Up Files → Review Backup must not start work. Verify per-item destinations and automatic intervals survive Back, cancel from both steps and confirm only once. Confirm Save Locally describes the exact target for each outcome.
+- [ ] With F4 watch the rate bars stop and restart on pause, offset rollback and retry. No steady estimate during stalls, and no claim of completion before verification. Check progress with VoiceOver and narrow windows.
 - [ ] In a separately authorized, disposable test environment, open the packaged app, sign in, quit and reopen, then verify account continuity after an updated package. Distinguish signed out, offline and unable to read account state. Record no secret values.
 - [ ] With a dedicated test Drive and explicit consent, back up a disposable nested project, verify, import into a fresh test catalog and save an older version to a new test folder. Compare paths, empty directories, sizes and digests. Confirm the original remains intact.
 - [ ] Change a target between review and install; confirm refusal to replace it. Repeat with Keep Both, Save As and Use This Copy. Check which associations changed and verify the Drive version still exists.
 - [ ] Simulate full disk and revoked access through test doubles rather than filling a real volume. Confirm a completed installation is still reported even if its location or journal write fails.
 - [ ] Opt in to a schedule, test changed and unchanged sources, pause and stop it. Confirm overlapping outputs block work and an inaccessible path cannot be forgotten. Cancelled reservations must not block later unrelated work.
+
+## Liquid Glass regression checks
+
+Use the same packaged build on macOS 26+ and macOS 15. Record the Xcode and SDK versions from the build log (both 26+). A successful build alone does not verify the appearance.
+
+- [ ] On macOS 26+, check native toolbar spacing, interactive glass controls and the bottom scroll edge. On macOS 15, check bordered buttons and a solid inset bar. Chart marks and table rows must remain legible on both.
+- [ ] In Explorer, change between zero, one and multiple selected files while resizing and toggling the inspector. Preview and Show in Finder appear only for one file. Scroll to the last row and confirm it stays reachable. Repeat with Reduce Motion, Reduce Transparency, increased contrast and VoiceOver.
+- [ ] Switch Media Library between grid and table in the toolbar. Confirm the checkmark, selected count and inspector stay in sync. In Music Projects, check warnings before opening a card.
+- [ ] With F4, compare Active, Queued and Needs Attention counts with the rows, including a completed save needing repair. Confirm pause, retry and cancel affect only the intended row. Verify that saving and verification do not show a completed byte bar.
 
 ## Visual and accessibility matrix
 

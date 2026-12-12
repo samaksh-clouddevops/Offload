@@ -46,28 +46,32 @@ struct RestoreReview: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(customName == nil ? "Save Locally" : "Save As").font(.title2.bold())
+            Label(customName == nil ? "Save Locally" : "Save As", systemImage: "icloud.and.arrow.down").font(.title2.bold())
             ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-            Text(item.name).lineLimit(2).truncationMode(.middle).font(.headline)
-            Text("\(item.archived.formatted()) · \(bytes(item.bytes)) · \(item.fileCount) files").foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(item.name).lineLimit(2).truncationMode(.middle).font(.headline)
+                Text("\(item.archived.formatted()) · \(bytes(item.bytes)) · \(item.fileCount) files").foregroundStyle(.secondary)
+                Text("Your Drive backup stays in place. Existing files won’t be replaced.").font(.callout)
+            }.padding(14).guideSurface(tint: .blue)
+            Text("1 · Choose where to save").font(.headline)
             if let destination {
                 let original = destination.isOriginal(for: item)
                 let label = original ? "Original folder" : destination.isDefault ? "Default folder" : "Selected folder"
                 Text(destination.savedName == nil ? label : "Last verified location").font(.headline)
                 Text(destination.folder.path).textSelection(.enabled).lineLimit(3).truncationMode(.middle)
                 if customName == nil {
-                    HStack {
-                        Button("Set as Default Folder") { check(remember: true) }
-                        if original { Button("Remember Original Folder") { check(remember: false) } }
+                    WorkspaceActionGroup {
+                        Button("Set as Default Folder") { check(remember: true) }.workspaceButton()
+                        if original { Button("Remember Original Folder") { check(remember: false) }.workspaceButton() }
                     }.disabled(checking || busy)
                 }
             }
-            HStack {
-                Button("Choose Folder…") { choose(saveAs: false) }
-                if customName == nil { Button("Save As…") { choose(saveAs: true) } }
-                else { Button("Save Locally Instead") { customName = nil; check() } }
-                if destination != nil { Button("Check Again") { check() } }
+            WorkspaceActionGroup {
+                Button("Choose Folder…", systemImage: "folder") { choose(saveAs: false) }.workspaceButton()
+                if customName == nil { Button("Save As…") { choose(saveAs: true) }.workspaceButton() }
+                else { Button("Save Locally Instead") { customName = nil; check() }.workspaceButton() }
+                if destination != nil { Button("Check Again") { check() }.workspaceButton() }
             }.disabled(checking || busy)
             if let customName {
                 TextField("Save as", text: Binding(get: { customName }, set: { value in
@@ -79,39 +83,40 @@ struct RestoreReview: View {
                 Text("Offload will remember the verified location for this backup on this Mac.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Divider()
+            Text("2 · Check the result before saving").font(.headline)
             if checking { ProgressView("Checking destination and file contents…").controlSize(.small) }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
             if let plan { preview(plan) }
             }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            Divider()
             HStack {
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { dismiss() }.workspaceButton().keyboardShortcut(.cancelAction)
                 Spacer()
                 if let plan, plan.result == .identical {
                     Button("Use This Copy") {
                         save(plan)
                         dismiss()
-                    }.disabled(checking || busy).keyboardShortcut(.defaultAction)
+                    }.workspaceButton(prominent: true).disabled(checking || busy).keyboardShortcut(.defaultAction)
                 } else {
                     let label = customName == nil ? "Save Locally" : "Save As"
                     Button(plan?.result == .keepBoth ? "Keep Both" : label) {
                         guard let plan, plan.canDownload, !busy, !checking else { return }
                         save(plan)
                         dismiss()
-                    }.disabled(plan?.canDownload != true || checking || busy).keyboardShortcut(.defaultAction)
+                    }.workspaceButton(prominent: true).disabled(plan?.canDownload != true || checking || busy).keyboardShortcut(.defaultAction)
                 }
-            }
+            }.workspaceGlassGroup()
         }.padding(24).frame(minWidth: 510, idealWidth: 565, minHeight: 365, idealHeight: 510)
         .task(id: revision) { await review() }
     }
 
     @ViewBuilder private func preview(_ plan: RestorePlan) -> some View {
         switch plan.result {
-        case .ready: Text("Save to").font(.headline)
-        case .identical: Text("Already on This Mac — no download needed.").font(.headline)
+        case .ready: Label("A new copy will be saved here", systemImage: "doc.badge.plus")
+        case .identical: Label("Already on This Mac — no download needed.", systemImage: "checkmark.circle")
         case .keepBoth:
-            Text("An existing item differs or couldn’t be verified. Keep both copies without replacing or merging anything.")
+            Label("An existing item differs or couldn’t be verified. Keep Both saves a separate copy here:", systemImage: "doc.on.doc")
         }
         Text(plan.target.path).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
         ForEach(plan.space.indices, id: \.self) { index in

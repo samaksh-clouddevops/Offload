@@ -58,9 +58,11 @@ struct OffloadSettings: View {
             Section("Google Drive") {
                 Toggle("Show earlier versions in Backups", isOn: $older)
                 Button("Manage Connection…") { openWindow(id: "workspace", value: SectionName.cloud.rawValue) }
+                    .workspaceButton()
             }
             Section("Backups") {
                 Button("Manage Schedules and Exclusions…") { openWindow(id: "workspace", value: SectionName.transfers.rawValue) }
+                    .workspaceButton()
                 Text("Schedules run while Offload is open. Quitting stops automatic checks.").font(.caption)
             }
             Section("Transfers") {
@@ -97,7 +99,14 @@ struct OffloadHelp: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Getting Started").font(.title2.bold())
-                Text("Choose Folder (⌘O), then review Overview. Use ⌘F in Storage Explorer to find indexed paths, Space for Quick Look and ⌥⌘I for details. Use ⌘[ and ⌘] for history.")
+                Text("1. Choose Folder (⌘O), select Downloads and click Scan Folder. You don’t need a Google account.")
+                Text("2. In Overview, choose a category and click Explore to see its biggest files first. Select a file and press Space to preview it, or click Show in Finder to see where it lives.")
+                Text("3. To keep a copy on Google Drive, connect in Backups and choose Back Up Files. Pick destinations, click Review Backup, then confirm with Save to Google Drive. Look in Transfers for progress.")
+                Text("To bring a backup back to your Mac, open Backups, select a version and choose Save Locally.")
+                Text("Comparing scans and projects").font(.headline)
+                Text("Rescan the same folder to compare up to 30 scans in Overview. Smart Storage → Map & Table shows which subfolders take up the most space. In Music Projects, expand a card to compare session dates. A folder backup includes more than the files matching your search.")
+                Text("Use ⌘F to search, ⌥⌘I for details and ⌘[ or ⌘] to go back or forward.")
+                Text("In a narrow window, hover over an icon in the bottom action bar to see its name. Use the toolbar to switch Media Library between grid and table.")
                 Text("Scan exclusions").font(.headline)
                 Text("Hidden files, links, cloud-managed content, system folders, application bundles and common dependency folders are excluded. Inaccessible paths can leave a partial index. App storage is a separate optional survey.")
                 Text("Backup safety").font(.headline)

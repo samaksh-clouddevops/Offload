@@ -39,7 +39,7 @@ struct Workspace: View {
     @State private var compared = Set<String>()
     @State private var previewScope: URL?
     @AppStorage("restoreScope") private var restoreScope = true
-    @AppStorage("introduced") private var introduced = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var message = ""
     @State private var worker: Task<Snapshot,Error>?
     @State private var preview: URL?
@@ -100,10 +100,12 @@ struct Workspace: View {
                 else if page == .analysis {
                     StorageDashboard(root: root, snapshot: snapshot, survey: $survey, trail: $route.trail, explore: explore).id(snapshot?.date)
                 } else if let snapshot {
-                    Text(root?.path ?? "").foregroundStyle(.secondary).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                    if page != .overview && page != .recommendations {
+                        Text(root?.path ?? "").foregroundStyle(.secondary).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                    }
                     if worker != nil { Label("Showing the previous completed scan", systemImage: "clock") }
                     if page == .overview || page == .recommendations {
-                        GuidedHome(snapshot: snapshot, root: root, page: destination) { group, filter in
+                        GuidedHome(snapshot: snapshot, root: root, page: destination, choose: choose, busy: busy) { group, filter in
                             var next = WorkspaceRoute(page: .explorer, group: group)
                             next.query.members = group?.members
                             if !filter.isEmpty { next.query.kinds = [filter] }
@@ -133,7 +135,8 @@ struct Workspace: View {
                                  canRefresh: canRefresh).id(page)
                     }
                 } else {
-                    ScanPanel(scanning: worker != nil, progress: message, choose: choose, introduced: $introduced) {
+                    ScanPanel(page: page, root: root, scanning: worker != nil, progress: message, choose: choose,
+                              openBackups: { destination.wrappedValue = .cloud }) {
                         if let worker { worker.cancel() } else { scanMac() }
                     }
                 }
@@ -142,10 +145,15 @@ struct Workspace: View {
                     if !message.isEmpty && (snapshot != nil || worker == nil) { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
                     Spacer()
                     if page != .transfers, let active = library.transfers.first(where: { $0.state.active }) {
-                        Button("\(active.state.rawValue.capitalized) · \(bytes(active.bytes)) / \(bytes(active.total))") { destination.wrappedValue = .transfers }
+                        Button { destination.wrappedValue = .transfers } label: {
+                            Label("\(active.state.rawValue.capitalized) · \(bytes(active.bytes)) / \(bytes(active.total))",
+                                  systemImage: active.upload ? "icloud.and.arrow.up" : "icloud.and.arrow.down")
+                                .monospacedDigit()
+                        }.workspaceButton().help("Show active transfer")
                     }
                 }.font(.caption)
             }.padding(16).quickLookPreview($preview).navigationTitle(page.rawValue)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: page)
         }.sheet(item: $upload) { BackupReview(selection: $0) }
         .onChange(of: preview) { if preview == nil { releasePreview() } }
         .onChange(of: route.selected) { preview = nil }
@@ -158,16 +166,38 @@ struct Workspace: View {
             forward: forward.isEmpty ? nil : { navigate(false) }, go: { destination.wrappedValue = $0 }))
         .onAppear { library.open() }.toolbar {
             ToolbarItemGroup(placement: .navigation) {
-                Button("Back", systemImage: "chevron.backward") { navigate(true) }.disabled(back.isEmpty)
-                Button("Forward", systemImage: "chevron.forward") { navigate(false) }.disabled(forward.isEmpty)
+                ControlGroup {
+                    Button("Back", systemImage: "chevron.backward") { navigate(true) }.disabled(back.isEmpty)
+                    Button("Forward", systemImage: "chevron.forward") { navigate(false) }.disabled(forward.isEmpty)
+                }
             }
-            if page != .cloud && page != .transfers {
-                Button("Choose Folder",systemImage:"folder.badge.plus",action:choose).disabled(worker != nil || hashing)
-                Button("Scan This Mac",systemImage:"internaldrive",action:scanMac).disabled(worker != nil || hashing)
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) { ToolbarSpacer(.fixed, placement: .navigation) }
+            #endif
+            ToolbarItem(placement: .navigation) {
+                Menu {
+                    ForEach(SectionName.allCases) { section in
+                        Button(section.rawValue, systemImage: section.icon) { destination.wrappedValue = section }
+                    }
+                } label: { Label("Go to", systemImage: "square.grid.2x2") }
+                    .help("Jump to a workspace even when the sidebar is hidden")
             }
-            if let worker { Button("Cancel scan") { worker.cancel() } }
-            else if let root, page != .cloud && page != .transfers {
+            ToolbarItemGroup(placement: .primaryAction) {
+              if page != .cloud && page != .transfers && (snapshot != nil || page == .analysis) {
+                Menu {
+                    Button("Choose Folder…", systemImage: "folder.badge.plus", action: choose)
+                    Button("Scan This Mac", systemImage: "internaldrive", action: scanMac)
+                } label: { Label("Choose Folder", systemImage: "folder.badge.plus") }
+                  primaryAction: { choose() }
+                    .disabled(busy).help("Choose a folder or scan this Mac")
+              }
+              if let worker {
+                if snapshot != nil || page == .analysis || page == .cloud || page == .transfers {
+                    Button("Cancel scan", systemImage: "stop.circle") { worker.cancel() }.disabled(worker.isCancelled)
+                }
+              } else if let root, page != .cloud && page != .transfers {
                 Button("Rescan",systemImage:"arrow.clockwise") { scan(root) }.disabled(hashing)
+              }
             }
         }.task {
             guard restoreScope, root == nil else { return }
@@ -276,29 +306,38 @@ struct Workspace: View {
     }
     func choose() {
         let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false
+        panel.prompt = "Scan Folder"
+        panel.message = "Choose a folder to see what’s taking up space. Nothing will be uploaded or deleted."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do { let grant = try url.bookmarkData(options:[.withSecurityScope,.securityScopeAllowOnlyReadAccess],includingResourceValuesForKeys:nil,relativeTo:nil); UserDefaults.standard.set(grant,forKey:"folder"); UserDefaults.standard.set(false,forKey:"wholeMac"); beginScope(url) } catch { message = error.localizedDescription }
     }
     private func beginScope(_ url: URL) {
-        invalidateHistory(); introduced = true
+        let target: SectionName = page == .cloud || page == .transfers ? .overview : page
+        invalidateHistory()
         if root != url { snapshot = nil }
-        root = url; route = WorkspaceRoute(); scan(url)
+        root = url; route = WorkspaceRoute(page: target); scan(url)
     }
     func scan(_ url: URL) {
         guard worker == nil else { return }
+        let db: Index
+        do { db = try database() }
+        catch { message = error.localizedDescription; return }
         route.selected = []; duplicates = []; compared = []; message = "Scanning…"
         let task = Task.detached(priority:.utility) {
             let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
-            return try Scanner.scan(url) { count in Task { @MainActor in message = "Scanned \(count) files…" } }
+            let result = try Scanner.scan(url) { count in
+                Task { @MainActor in
+                    if worker != nil, root == url { message = "Scanned \(count) files…" }
+                }
+            }
+            return try await db.save(result, root: url)
         }
         worker = task
         Task {
             defer { worker = nil }
             do {
-                let result = try await task.value
-                guard !task.isCancelled else { throw CancellationError() }
-                try await database().save(result,root:url)
-                invalidateHistory(); snapshot = result; message = "Scan complete."
+                let saved = try await task.value
+                invalidateHistory(); snapshot = saved; message = "Scan complete."
             }
             catch { message = task.isCancelled ? "Scan cancelled." : error.localizedDescription }
         }

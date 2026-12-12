@@ -26,14 +26,10 @@ struct CloudView: View {
     }
 
     var body: some View {
-        VStack(alignment:.leading,spacing:14) {
-            Text("Only Offload-managed backups are shown, not your entire Google Drive. Backups keep local originals. Save Locally never replaces an existing item.").foregroundStyle(.secondary)
-            Text("Folders include hidden files. Plugins, external dependencies, extended attributes and permissions require a separate backup.").font(.callout)
+        List(selection: $selected) {
+          Section {
             if let catalog = library.catalog {
-                Label(catalog.accountLabel, systemImage: "person.crop.circle").font(.headline)
-                Text("Google storage available: \(catalog.available.map(bytes) ?? "Unknown")").font(.caption)
-                Text("Last complete refresh: \(catalog.lastRefresh?.formatted() ?? "Not yet refreshed") · Catalog records do not guarantee current file availability.")
-                    .font(.caption).foregroundStyle(.secondary)
+                dashboard(catalog)
                 if library.stale {
                     Label("Cached records only. Drive changes may be missing.", systemImage: "clock")
                         .foregroundStyle(.orange)
@@ -41,17 +37,30 @@ struct CloudView: View {
                 if catalog.unreadable > 0 {
                     Text("Skipped \(catalog.unreadable) unreadable local records.").foregroundStyle(.orange)
                 }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Keep a copy on Google Drive", systemImage: "icloud.and.arrow.up").font(.title2.bold())
+                    Text(library.accountUnavailable ? "Retry account access to see your saved backups." :
+                         library.signedIn ? "Refresh the catalog to load your backups." :
+                         "Sign in to choose files for backup or bring a saved copy back to this Mac. You can scan without signing in.")
+                    Text("Only Offload backups appear here. Originals stay on this Mac.").foregroundStyle(.secondary)
+                }.padding(16).guideSurface()
             }
-            ScrollView(.horizontal) { HStack {
+            WorkspaceActionGroup {
                 if library.signedIn {
-                    Button("Save to Google Drive…") { upload = BackupSelection.choose() }.disabled(library.historyWarning != nil)
-                    Button("Automatically Back Up…") { upload = BackupSelection.choose(automatic: true) }.disabled(library.historyWarning != nil)
-                    Button("Refresh Catalog") { library.run("Connecting…") { try await library.refresh() } }
-                    Button("Organization Preview…") { inventory = true }.disabled(library.catalog == nil)
-                    Button("Disconnect") { library.run("Disconnecting…") { try await cloud.disconnect() } }
+                    Button("Back Up Files…", systemImage: "icloud.and.arrow.up") { upload = BackupSelection.choose() }
+                        .workspaceButton(prominent: true).disabled(library.catalog == nil || library.historyWarning != nil)
+                    Button("Refresh Catalog") { library.run("Connecting…") { try await library.refresh() } }.workspaceButton()
+                    Menu("More") {
+                        Button("Automatically Back Up…") { upload = BackupSelection.choose(automatic: true) }
+                            .disabled(library.catalog == nil || library.historyWarning != nil)
+                        Button("Organization Preview…") { inventory = true }.disabled(library.catalog == nil)
+                        Divider()
+                        Button("Disconnect") { library.run("Disconnecting…") { try await cloud.disconnect() } }
+                    }.fixedSize()
                 } else if library.accountUnavailable {
                     Label("Could not read the saved account", systemImage: "exclamationmark.triangle")
-                    Button("Retry Account Access") { library.retryAccount() }
+                    Button("Retry Account Access") { library.retryAccount() }.workspaceButton(prominent: true)
                 } else {
                     Button("Sign in with Google") {
                         library.run("Complete sign-in in your browser…") {
@@ -59,18 +68,21 @@ struct CloudView: View {
                             try await cloud.connect()
                             try await library.refresh()
                         }
-                    }.buttonStyle(.borderedProminent)
-                    Button("Configure Google client…") { setup = true }
+                    }.workspaceButton(prominent: true)
+                    Button("Configure Google client…") { setup = true }.workspaceButton()
                 }
-            }.disabled(library.job != nil) }
+            }.disabled(library.job != nil)
             if let warning = library.historyWarning { Text(warning).foregroundStyle(.orange) }
             transferStatus
             if library.catalog?.versions.isEmpty == true && library.job == nil {
-                Text("No saved backups for this account. Archive an item or refresh the catalog.")
+                Text("No backups listed. Choose Back Up Files to review your first copy, or refresh the catalog.")
             }
-            if history != nil { Button("Back to Backups") { history = nil; selected = nil } }
-            else if library.catalog != nil { Toggle("Show earlier versions", isOn: $showOlder) }
-            List(versions, selection: $selected) { item in
+            if history != nil { Button("Back to Backups", systemImage: "chevron.backward") { history = nil; selected = nil }.workspaceButton() }
+            else if library.catalog?.versions.isEmpty == false { Toggle("Show earlier versions", isOn: $showOlder) }
+          }.selectionDisabled()
+          Section(history == nil ? "Saved backups" : "Version history") {
+            ForEach(versions) { item in
+              VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Image(systemName: item.isFolder ? "folder" : "doc")
                     VStack(alignment:.leading) {
@@ -93,11 +105,15 @@ struct CloudView: View {
                         Button("Version History") { selected = item.id; history = item.series ?? item.id }
                         Button(library.pins.contains(item.id) ? "Unpin" : "Keep on This Mac") { library.togglePin(item) }
                     }.fixedSize().disabled(library.job != nil)
-                    Button("Save Locally…") { review = SaveReviewRequest(item) }.disabled(!library.signedIn || library.job != nil)
-                }.tag(item.id)
+                    Button("Save Locally…", systemImage: "icloud.and.arrow.down") { review = SaveReviewRequest(item) }
+                        .workspaceButton().disabled(!library.signedIn || library.job != nil)
+                }
+                if item.id == selected { Divider(); versionDetails(item) }
+              }.tag(item.id).padding(.vertical, 4)
             }
-            if let item = versions.first(where: { $0.id == selected }) { versionDetails(item) }
-        }.sheet(item: $upload) { BackupReview(selection: $0) }
+          }
+        }.listStyle(.inset).buttonStyle(.borderless)
+        .sheet(item: $upload) { BackupReview(selection: $0) }
         .focusedSceneValue(\.backupActions, backupActions)
         .sheet(isPresented: $inventory) { if let catalog = library.catalog { DrivePreview(catalog: catalog) } }
         .onChange(of: library.catalog?.accountKey) { history = nil; upload = nil; selected = nil; review = nil; inventory = false }
@@ -130,6 +146,31 @@ struct CloudView: View {
             }.padding(24).frame(width:440).onDisappear { clientSecret = "" }
         }.onAppear { library.open() }
     }
+    private func dashboard(_ catalog: BackupCatalog) -> some View {
+        let count = Set(catalog.versions.map { $0.series ?? $0.id }).count
+        return VStack(alignment: .leading, spacing: 10) {
+            Label(catalog.accountLabel, systemImage: "person.crop.circle").font(.title3.bold())
+                .lineLimit(1).truncationMode(.middle)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), alignment: .leading)], alignment: .leading) {
+                metric("Offload backups", count.formatted(), icon: "externaldrive.badge.icloud")
+                metric("Saved versions", catalog.versions.count.formatted(), icon: "clock.arrow.circlepath")
+                metric("Google storage free", catalog.available.map(bytes) ?? "Unknown", icon: "internaldrive")
+            }
+            Text("Last full refresh: \(catalog.lastRefresh?.formatted() ?? "Not yet refreshed"). Use Version → Check Contents to verify a copy.")
+                .font(.callout).foregroundStyle(.secondary)
+            DisclosureGroup("What’s included?") {
+                Text("Only Offload backups, not your entire Drive. Backups keep originals and include hidden files in folders. Save Locally never replaces an existing item. Back up external samples, plug-ins, extended attributes and permissions separately.")
+            }.font(.callout)
+        }.padding(16).guideSurface()
+    }
+
+    private func metric(_ label: String, _ value: String, icon: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(label, systemImage: icon).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.title2.bold()).monospacedDigit()
+        }.accessibilityElement(children: .combine)
+    }
+
     private var backupActions: BackupActions? {
         guard library.signedIn, library.job == nil, let item = versions.first(where: { $0.id == selected }) else { return nil }
         return BackupActions(save: { review = SaveReviewRequest(item) }, check: { library.verify([item]) })
@@ -184,10 +225,10 @@ struct CloudView: View {
                     Text("The copy is on disk, but Offload couldn’t remember its location. Repair checks it without downloading again.")
                         .foregroundStyle(.orange)
                 }
-                HStack {
-                    Button("Open") { library.show(saved, reveal: false) }
-                    Button("Reveal in Finder") { library.show(saved, reveal: true) }
-                    if saved.needsRepair { Button("Repair Location") { library.repair(saved) } }
+                WorkspaceActionGroup {
+                    Button("Open") { library.show(saved, reveal: false) }.workspaceButton()
+                    Button("Reveal in Finder") { library.show(saved, reveal: true) }.workspaceButton()
+                    if saved.needsRepair { Button("Repair Location") { library.repair(saved) }.workspaceButton() }
                 }
             }
             if !library.status.isEmpty { Text(library.status).foregroundStyle(.secondary) }

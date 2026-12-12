@@ -69,25 +69,34 @@ struct FileInspector: View {
                     if let rule = library.rules.first(where: { $0.grant.path == (folder ?? root)?.path }) {
                         Text(rule.paused ? "Automatic backup paused" : "Backs up every \(rule.minutes) minutes while running")
                     }
-                    Button("Rescan", action: refresh).disabled(!canRefresh)
+                    Button("Rescan", systemImage: "arrow.clockwise", action: refresh).workspaceButton().disabled(!canRefresh)
                 } else if selection.rows.count == 1, let file = selection.rows.first {
                     FileThumbnail(entry: file.entry, root: root, side: 160).frame(maxWidth: .infinity)
                     Text(file.name).font(.headline).textSelection(.enabled)
                     Text(file.parent).textSelection(.enabled).foregroundStyle(.secondary)
-                    Text(file.kind + " · " + file.entry.type)
-                    Text("Logical: \(bytes(file.size)) · Allocated: \(bytes(file.allocated))")
-                    Text("Created: " + (file.entry.created?.formatted() ?? "Unknown"))
-                    Text("Modified: " + (file.entry.modified?.formatted() ?? "Unknown"))
-                    Text("Last accessed: " + (file.entry.accessed?.formatted() ?? "Unknown"))
+                    WorkspaceActionGroup {
+                        Button("Quick Look", systemImage: "eye") { preview(file.entry) }.workspaceButton()
+                        Button("Reveal in Finder", systemImage: "folder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([file.entry.url])
+                        }.workspaceButton()
+                    }
+                    Divider()
+                    LabeledContent("Kind", value: file.kind)
+                    LabeledContent("Size", value: bytes(file.size))
+                    LabeledContent("Allocated", value: bytes(file.allocated))
+                    LabeledContent("Modified", value: file.entry.modified?.formatted() ?? "Unknown")
+                    DisclosureGroup("More information") {
+                        LabeledContent("Type", value: file.entry.type)
+                        LabeledContent("Created", value: file.entry.created?.formatted() ?? "Unknown")
+                        LabeledContent("Last accessed", value: file.entry.accessed?.formatted() ?? "Unknown")
+                    }
                     if let project = file.entry.project { Text("Project: " + project) }
                     Text(group?.explanation ?? file.entry.advice).foregroundStyle(.secondary)
                     Divider()
                     Text(file.backup).font(.headline)
                     Text("Checked: " + (file.checked?.formatted() ?? "No current check"))
-                    Button("Quick Look") { preview(file.entry) }
-                    Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([file.entry.url]) }
                     if let transfer = library.associated(file.entry), let item = library.item(transfer.version) {
-                        Button("Check Backup Contents") { library.verify([item]) }.disabled(library.job != nil)
+                        Button("Check Backup Contents") { library.verify([item]) }.workspaceButton().disabled(library.job != nil)
                     }
                 } else {
                     Text("\(selection.rows.count) selected").font(.headline)
@@ -97,8 +106,12 @@ struct FileInspector: View {
                     }
                     Text("\(selection.verified) verified · \(selection.rows.count - selection.verified) not verified")
                 }
-                if !selection.rows.isEmpty { Button("Save to Google Drive…", action: backup).disabled(!canUpload) }
             }.frame(maxWidth: .infinity, alignment: .leading).padding()
+        }.workspaceBar {
+            if !selection.rows.isEmpty {
+                Button("Review Backup…", systemImage: "icloud.and.arrow.up", action: backup)
+                    .workspaceButton(prominent: true).disabled(!canUpload)
+            }
         }
     }
 }

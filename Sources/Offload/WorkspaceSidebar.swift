@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum SectionName: String, Identifiable {
+enum SectionName: String, Identifiable, CaseIterable {
     case overview = "Overview", recommendations = "Recommendations"
     case explorer = "Storage Explorer", analysis = "Smart Storage"
     case projects = "Music Projects", media = "Media Library"
@@ -8,6 +8,15 @@ enum SectionName: String, Identifiable {
     case cloud = "Backups", transfers = "Transfers"
 
     var id: Self { self }
+    var tint: Color {
+        switch self {
+        case .overview, .explorer: .blue
+        case .analysis, .recommendations: .indigo
+        case .projects, .media: .purple
+        case .review, .duplicates: .orange
+        case .cloud, .transfers: .teal
+        }
+    }
     var icon: String {
         switch self {
         case .overview: "chart.bar"
@@ -38,7 +47,7 @@ struct WorkspaceSidebar: View {
             }
             Section("Google Drive") {
                 destinations([.cloud])
-                Label(SectionName.transfers.rawValue, systemImage: SectionName.transfers.icon)
+                destination(.transfers)
                     .badge(library.transfers.count { $0.state.active || $0.state == .queued })
                     .tag(SectionName.transfers)
                 if library.historyWarning != nil {
@@ -55,6 +64,15 @@ struct WorkspaceSidebar: View {
     }
 
     private func destinations(_ items: [SectionName]) -> some View {
-        ForEach(items) { item in Label(item.rawValue, systemImage: item.icon).tag(item) }
+        ForEach(items) { item in destination(item).tag(item) }
+    }
+
+    private func destination(_ item: SectionName) -> some View {
+        Label {
+            Text(item.rawValue)
+        } icon: {
+            Image(systemName: item.icon).symbolVariant(page == item ? .fill : .none)
+                .foregroundStyle(page == item ? Color.primary : item.tint)
+        }.padding(.vertical, 3)
     }
 }

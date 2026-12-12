@@ -23,6 +23,7 @@ public struct Snapshot: Codable, Sendable {
     public let entries: [Entry]
     public let skipped: Int
     public let date: Date
+    public internal(set) var history: ScanHistory? = nil
 }
 
 public enum Scanner {
@@ -37,8 +38,20 @@ public enum Scanner {
         let parts = components(url).starts(with:temp) ? Array(components(url).dropFirst(temp.count)) : Array(url.pathComponents.dropFirst())
         return !parts.contains { $0.hasPrefix(".") || excluded.contains($0) || $0.lowercased().hasSuffix(".app") }
     }
+    static func location(_ root: URL) -> String? {
+        // Re-read the path, not potentially cached values on a bookmarked URL.
+        let current = URL(fileURLWithPath: root.path, isDirectory: true)
+        var info = stat()
+        guard lstat(current.path, &info) == 0, info.st_ino != 0,
+              let volume = try? current.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString,
+              !volume.isEmpty else { return nil }
+        let birth = info.st_birthtimespec
+        return "\(volume):\(info.st_ino):\(birth.tv_sec):\(birth.tv_nsec)"
+    }
+
     public static func scan(_ root: URL, progress: @Sendable (Int) -> Void = {_ in}) throws -> Snapshot {
         guard safe(root), root.standardizedFileURL.path == root.resolvingSymlinksInPath().standardizedFileURL.path else { throw CocoaError(.fileReadNoPermission) }
+        let identity = location(root)
         let keys: Set<URLResourceKey> = [.isDirectoryKey,.isPackageKey,.isSymbolicLinkKey,.isRegularFileKey,.fileSizeKey,.totalFileAllocatedSizeKey,.contentModificationDateKey,.creationDateKey,.contentAccessDateKey,.contentTypeKey,.isUbiquitousItemKey]
         var entries = [Entry](), skipped = 0, projects = Set<URL>()
         guard let walk = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles], errorHandler: { _,_ in skipped += 1; return true }) else { throw CocoaError(.fileReadNoPermission) }
@@ -72,7 +85,13 @@ public enum Scanner {
             }
             return e
         }
-        return Snapshot(entries:grouped, skipped:skipped,date:Date())
+        var result = Snapshot(entries:grouped, skipped:skipped,date:Date())
+        if let identity {
+            guard identity == location(root) else { throw CocoaError(.fileReadUnknown) }
+            result.history = try ScanHistory(location: identity, snapshot: result)
+        }
+        try Task.checkCancellation()
+        return result
     }
 }
 
@@ -85,24 +104,60 @@ public actor Index {
         guard sqlite3_exec(db,"CREATE TABLE IF NOT EXISTS snapshots(root TEXT PRIMARY KEY,payload BLOB NOT NULL)",nil,nil,nil) == SQLITE_OK else { sqlite3_close(db); throw CocoaError(.fileWriteUnknown) }
         return db
     }
-    public func save(_ snapshot: Snapshot, root: URL) throws {
-        let data = try JSONEncoder().encode(snapshot)
+    private struct Header: Decodable {
+        let date: Date
+        let history: ScanHistory?
+    }
+
+    struct OutdatedScan: LocalizedError {
+        var errorDescription: String? { "A newer scan was saved in another window. Rescan to update this window." }
+    }
+
+    @discardableResult public func save(_ snapshot: Snapshot, root: URL) throws -> Snapshot {
+        try Task.checkCancellation()
         let db = try connection(); defer { sqlite3_close(db) }
+        // Serialize the history update across windows, even with separate Index actors.
+        sqlite3_busy_timeout(db, 3000)
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+        var committed = false
+        defer { if !committed { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) } }
+        var updated = snapshot
+        if let previous = try read(Header.self, from: db, root: root) {
+            guard previous.date <= snapshot.date else { throw OutdatedScan() }
+            updated.history?.prepend(previous.history)
+        }
+        try Task.checkCancellation()
+        let data = try JSONEncoder().encode(updated)
+        try Task.checkCancellation()
         var s: OpaquePointer?
         defer { sqlite3_finalize(s) }
         guard sqlite3_prepare_v2(db,"INSERT OR REPLACE INTO snapshots VALUES(?,?)",-1,&s,nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
         let copy = unsafeBitCast(-1,to:sqlite3_destructor_type.self)
         guard sqlite3_bind_text(s,1,root.path,-1,copy) == SQLITE_OK, data.withUnsafeBytes({sqlite3_bind_blob64(s,2,$0.baseAddress,UInt64($0.count),copy)}) == SQLITE_OK, sqlite3_step(s) == SQLITE_DONE else { throw CocoaError(.fileWriteUnknown) }
+        try Task.checkCancellation()
+        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+        committed = true
+        return updated
     }
     public func load(_ root: URL) throws -> Snapshot? {
         let db = try connection(); defer { sqlite3_close(db) }
+        let saved = try read(Snapshot.self, from: db, root: root)
+        if let identity = saved?.history?.location {
+            let access = root.startAccessingSecurityScopedResource()
+            defer { if access { root.stopAccessingSecurityScopedResource() } }
+            guard Scanner.location(root) == identity else { throw CocoaError(.fileReadNoSuchFile) }
+        }
+        return saved
+    }
+
+    private func read<T: Decodable>(_ type: T.Type, from db: OpaquePointer, root: URL) throws -> T? {
         var s: OpaquePointer?
         defer { sqlite3_finalize(s) }
         guard sqlite3_prepare_v2(db,"SELECT payload FROM snapshots WHERE root=?",-1,&s,nil) == SQLITE_OK, sqlite3_bind_text(s,1,root.path,-1,unsafeBitCast(-1,to:sqlite3_destructor_type.self)) == SQLITE_OK else { throw CocoaError(.fileReadCorruptFile) }
         let result = sqlite3_step(s)
         if result == SQLITE_DONE { return nil }
         guard result == SQLITE_ROW, let bytes = sqlite3_column_blob(s,0) else { throw CocoaError(.fileReadCorruptFile) }
-        return try JSONDecoder().decode(Snapshot.self,from:Data(bytes:bytes,count:Int(sqlite3_column_bytes(s,0))))
+        return try JSONDecoder().decode(type,from:Data(bytes:bytes,count:Int(sqlite3_column_bytes(s,0))))
     }
 }
 

@@ -1,5 +1,4 @@
 import SwiftUI
-import Charts
 import CryptoKit
 import OffloadCore
 
@@ -7,6 +6,8 @@ struct GuidedHome: View {
     let snapshot: Snapshot
     let root: URL?
     @Binding var page: SectionName?
+    let choose: () -> Void
+    let busy: Bool
     let explore: (StorageRecommendation?, String) -> Void
     private let library = CloudLibrary.shared
     @State private var report: GuidedStorage?
@@ -56,25 +57,42 @@ struct GuidedHome: View {
     var body: some View {
         let current = revision
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 16) {
-                Text("\(snapshot.entries.count) indexed files · \(snapshot.skipped) skipped or inaccessible · \(snapshot.date.formatted())")
-                    .font(.callout).foregroundStyle(.secondary)
+            LazyVStack(alignment: .leading, spacing: 18) {
+                if page == .recommendations {
+                    Text("What’s worth a closer look?").font(.title.bold()).accessibilityAddTraits(.isHeader)
+                    Text("Open a suggestion to see the files behind it. Nothing is selected for you.").foregroundStyle(.secondary)
+                }
+                HStack {
+                    Label(root?.path ?? "Last scan", systemImage: "folder").lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    Spacer()
+                    Text(snapshot.date, format: .dateTime.month().day().year().hour().minute())
+                }.font(.callout).foregroundStyle(.secondary)
+                if snapshot.skipped > 0 {
+                    Label("\(snapshot.skipped) skipped or inaccessible. Results only include files Offload could scan.",
+                          systemImage: "info.circle").font(.callout)
+                }
                 if let report, loaded == current {
-                    recommendations(report.groups)
-                    if page != .recommendations {
-                        if let verified = report.verifiedBytes {
-                            Text("Verified share of indexed bytes: \(bytes(verified)) of \(bytes(report.indexedBytes)) · \((Double(verified) / Double(report.indexedBytes)).formatted(.percent.precision(.fractionLength(1))))")
-                        } else { Text("Verified share unavailable · Check backup contents in Smart Storage.").foregroundStyle(.secondary) }
-                        Text("Excludes hidden files, system locations, links and cloud-managed items. Indexed sizes are not volume usage.").font(.caption)
-                        overview(report.categories)
+                    if page == .recommendations {
+                        recommendations(report.groups)
+                    } else if snapshot.entries.isEmpty {
+                        emptyScan
+                        ScanTrends(history: snapshot.history)
+                    } else {
+                        StorageOverview(highlights: StorageHighlights(categories: report.categories),
+                                        total: report.indexedBytes, count: snapshot.entries.count,
+                                        browse: { explore(nil, $0) }, folders: { page = .analysis })
+                        recommendations(report.groups)
+                        ScanTrends(history: snapshot.history)
+                        scanDetails(report)
                     }
                 } else if let failure {
                     Label(failure, systemImage: "exclamationmark.triangle")
+                    Button("Browse Scanned Files") { explore(nil, "") }
                 } else {
                     ProgressView("Reviewing indexed files…")
                 }
-            }.padding(3)
-        }
+            }.padding(5)
+        }.id(page)
         .task(id: current) { await evaluate(current) }
         .sheet(isPresented: $previewDrive) {
             if let catalog = library.catalog { DrivePreview(catalog: catalog) }
@@ -126,32 +144,28 @@ struct GuidedHome: View {
             return decision.evidence != fingerprint(group) || (decision.until.map { $0 <= now } ?? false)
         }
         let displayed = inbox && showHidden ? groups : visible
-        let projects = visible.count { $0.isProject }
-        let managed = library.catalog?.versions.count ?? 0
-        ViewThatFits(in: .horizontal) {
-            HStack { shortcuts(media: visible.count - projects, projects: projects, managed: managed) }
-            VStack(alignment: .leading) { shortcuts(media: visible.count - projects, projects: projects, managed: managed) }
-        }
         if !inbox {
             HStack {
-                Text("Recommended for review").font(.title2.bold())
+                Text("Worth a closer look").font(.title2.bold()).accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button("See All (\(visible.count))") { page = .recommendations }
+                if !groups.isEmpty { Button("See All (\(visible.count))") { page = .recommendations } }
             }
         }
         if inbox && visible.count != groups.count {
             Toggle("Include \(groups.count - visible.count) hidden suggestions", isOn: $showHidden)
         }
-        if displayed.isEmpty && !groups.isEmpty { Text("Suggestions are hidden by your review preferences.") }
+        if displayed.isEmpty && !groups.isEmpty { Text("You’ve hidden these suggestions. You can bring them back in Recommendations.") }
         else if groups.isEmpty {
-            Text("No matching review groups in this scan. This does not confirm backup coverage.")
-                .foregroundStyle(.secondary)
+            Text("No suggestions this time. You can still check individual files or compare folders. This doesn’t mean everything is backed up.").foregroundStyle(.secondary)
+            if snapshot.entries.isEmpty { Button("Choose Another Folder…", action: choose).disabled(busy) }
+            else { Button("Browse All Files", systemImage: "doc.text.magnifyingglass") { explore(nil, "") } }
         } else {
-            Text("Reviewing files won’t upload or remove them. Sizes are indexed bytes, not space freed.")
-                .font(.callout).foregroundStyle(.secondary)
             ForEach(displayed.prefix(inbox ? displayed.count : 1)) { group in
                 RecommendationRow(group: group) { explore(group, "") }
-                if group.isProject {
+                if group.isProject && !inbox {
+                    Button("Check the whole project in Music Projects", systemImage: "pianokeys") { page = .projects }
+                }
+                if group.isProject && inbox {
                     let marked = finished[key(group)].map { $0 == fingerprint(group) } ?? false
                     Toggle("I’ve completed this project · applies only to this evidence, not a cleanup approval", isOn: Binding(
                         get: { marked }, set: { value in
@@ -160,7 +174,8 @@ struct GuidedHome: View {
                         })).font(.caption)
                     if marked { Text("Review a complete folder backup in Music Projects. Keep local until external assets are checked.").font(.caption) }
                 }
-                HStack {
+                if inbox {
+                  HStack {
                     if let decision = saved[key(group)] {
                         Text(decision.excluded ? "Folder excluded for this rule" : decision.evidence != fingerprint(group) ? "Files or backup evidence changed" : decision.until.map { "Reminder: " + $0.formatted() } ?? "Dismissed")
                         Button("Reset") { save(group, reset: true) }
@@ -170,7 +185,8 @@ struct GuidedHome: View {
                         Button("Dismiss Until Evidence Changes") { save(group) }
                         Button("Exclude Folder for This Rule") { save(group, exclude: true) }
                     }.fixedSize()
-                }.font(.caption)
+                  }.font(.caption)
+                }
             }
         }
         if inbox {
@@ -178,37 +194,43 @@ struct GuidedHome: View {
         }
     }
 
-    @ViewBuilder private func shortcuts(media: Int, projects: Int, managed: Int) -> some View {
-        Button("Backup reviews (\(media))", systemImage: "externaldrive") { page = .recommendations }
-        Button("Organize Drive · \(managed) managed versions", systemImage: "folder.badge.gearshape") {
-            if library.catalog == nil { page = .cloud } else { previewDrive = true }
-        }
-        Button("Local projects (\(projects))", systemImage: "pianokeys") { page = .projects }
+    private var emptyScan: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("No files to show here", systemImage: "folder").font(.title2.bold())
+            Text("This folder may be empty or contain only files Offload skips, like hidden files and cloud-only items. Try Downloads or a folder with photos.")
+            Button("Choose Another Folder…", action: choose).workspaceButton(prominent: true).disabled(busy)
+        }.padding(22).guideSurface()
     }
 
-    @ViewBuilder private func overview(_ categories: [String: Int64]) -> some View {
+    @ViewBuilder private func scanDetails(_ report: GuidedStorage) -> some View {
         Divider()
-        if let volume {
-            ProgressView(value: Double(volume.total - volume.available), total: Double(volume.total)) {
-                Text("Volume · \(bytes(volume.available)) available of \(bytes(volume.total))")
-            }.accessibilityValue("\(bytes(volume.available)) available of \(bytes(volume.total))")
-        } else { Text("Volume capacity unavailable").foregroundStyle(.secondary) }
-        Text("Indexed storage").font(.title2.bold())
-        if categories.isEmpty {
-            Text("No files were indexed in this location.")
-        } else {
-            let keys = categories.keys.sorted()
-            Chart(keys, id: \.self) { key in
-                BarMark(x: .value("Logical bytes", categories[key] ?? 0), y: .value("Category", key))
-                    .foregroundStyle(CategoryButton.appearance(key).1)
-            }.frame(height: CGFloat(keys.count) * 26).accessibilityHidden(true)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 165))], spacing: 8) {
-                ForEach(keys, id: \.self) { key in
-                    CategoryButton(name: key, size: bytes(categories[key] ?? 0)) { explore(nil, key) }
-                }
-            }
+        HStack {
+            Label("Google Drive backups", systemImage: "icloud").font(.headline)
+            Spacer()
+            Button("Open Backups") { page = .cloud }.workspaceButton()
         }
-        Button("Explore large folders and app caches", systemImage: "chart.bar.xaxis") { page = .analysis }
+        if let verified = report.verifiedBytes, report.indexedBytes > 0 {
+            ComparisonBar(fraction: Double(verified) / Double(report.indexedBytes), tint: .teal)
+            Text("Verified against backups: \(bytes(verified)) of \(bytes(report.indexedBytes)) scanned (\((Double(verified) / Double(report.indexedBytes)).formatted(.percent.precision(.fractionLength(1))))).")
+        } else if library.catalog == nil {
+            Text("Optional: open Backups to connect Google Drive or restore a saved copy. Scanning alone doesn’t back up files.").foregroundStyle(.secondary)
+        } else {
+            Text("Backup coverage is unknown. Open Backups and check the contents of a saved copy.").foregroundStyle(.secondary)
+        }
+        if library.catalog != nil {
+            Button("Preview Drive Organization…", systemImage: "folder.badge.gearshape") { previewDrive = true }
+        }
+        DisclosureGroup("Disk capacity and scan limits") {
+            VStack(alignment: .leading, spacing: 10) {
+                if let volume {
+                    ProgressView(value: Double(volume.total - volume.available), total: Double(volume.total)) {
+                        Text("Entire disk: \(bytes(volume.available)) available of \(bytes(volume.total))")
+                    }.accessibilityValue("\(bytes(volume.available)) available of \(bytes(volume.total))")
+                } else { Text("Disk capacity unavailable") }
+                Text("Scans skip hidden files, system locations, links and cloud-managed items. File sizes aren’t a measure of disk space you can free. Backups keep your originals.")
+                    .foregroundStyle(.secondary)
+            }.padding(.top, 8)
+        }
     }
 }
 
@@ -217,7 +239,7 @@ extension StorageRecommendation {
         switch reason {
         case .olderMedia: "Unchanged for over 90 days at scan time. Check whether you need a backup."
         case .largeArchive: "Documents or archives of at least 100 MiB unchanged for over 90 days at scan time."
-        case .incomplete: "Scan or backup evidence is incomplete. Check these files before deciding."
+        case .incomplete: "These files hadn’t changed for over 90 days when scanned. Offload couldn’t confirm their backup status. Open them to see what you still need."
         case .project:
             switch decision.action {
             case .archiveFirst: "Inactive project with unverified members. Review a whole-folder backup in Music Projects and keep the originals."
@@ -239,27 +261,30 @@ private struct RecommendationRow: View {
     var body: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
-                Label(group.decision.action.rawValue + (group.isProject ? " · Music project" : " · Older files"),
+                Label((group.folder as NSString).lastPathComponent,
                       systemImage: group.isProject ? "pianokeys" : "photo.on.rectangle")
-                    .font(.headline)
-                Text(group.folder).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
-                Text(group.explanation).font(.callout).foregroundStyle(.secondary)
-                Text("Last indexed change: \(group.decision.latest?.formatted() ?? "Unknown") · \(group.decision.verified) matching checks").font(.caption)
+                    .font(.title3.bold()).lineLimit(1).truncationMode(.middle)
+                Text(group.folder).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                Text(group.explanation).fixedSize(horizontal: false, vertical: true)
                 ViewThatFits(in: .horizontal) {
                     HStack { details; Spacer(); action }
                     VStack(alignment: .leading) { details; action }
                 }
+                DisclosureGroup("Why this suggestion?") {
+                    Text("\(group.decision.action.rawValue) · \(group.decision.confidence.rawValue) confidence. Last change: \(group.decision.latest?.formatted() ?? "Unknown"). Files matching backup checks: \(group.decision.verified). Reviewing doesn’t upload or delete anything.")
+                        .foregroundStyle(.secondary)
+                }.font(.callout)
             }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
         }
     }
 
     private var details: some View {
-        Text("\(group.members.count) files · \(bytes(group.logicalBytes)) · \(group.decision.confidence.rawValue) confidence")
+        Text("\(group.members.count) \(group.members.count == 1 ? "file" : "files") · \(bytes(group.logicalBytes))")
             .font(.callout).monospacedDigit()
     }
 
     private var action: some View {
-        Button("Review Files", action: review).accessibilityLabel("Review files in \(group.folder)")
+        Button("Review Files", action: review).workspaceButton().accessibilityLabel("Review files in \(group.folder)")
     }
 }
 
