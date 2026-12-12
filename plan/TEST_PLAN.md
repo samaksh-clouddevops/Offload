@@ -6,7 +6,7 @@ Run from the repository root:
 
     swift test
 
-At plan creation the command passed six Swift Testing tests on Apple Silicon. After fetching the two implementation commits, the release app target builds, but swift test currently fails at compile time in ArchiveTests.swift. Add try to the throwing RestoreDestination.saved call nested in #require, then rerun the complete suite. The output also prints an XCTest summary of zero cases because the current tests use Swift Testing.
+At plan creation the command passed six Swift Testing tests on Apple Silicon. After fetching the implementation commits and fixing the bookmark alias handling and compile assertion, the release app target builds and all 33 Swift Testing cases pass. The output also prints an XCTest summary of zero cases because the current tests use Swift Testing.
 
 ## Test rules
 

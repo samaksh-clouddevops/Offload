@@ -84,9 +84,11 @@ private func restoreDirectory() throws -> URL {
     let chosen = RestoreDestination(selected: other)
     #expect(throws: (any Error).self) { try chosen.remember(for: item, asDefault: false, defaults: defaults) }
     try chosen.remember(for: item, asDefault: true, defaults: defaults)
-    #expect(try RestoreDestination.suggested(for: item, defaults: defaults)?.folder.path == other.path)
+    #expect(try RestoreDestination.suggested(for: item, defaults: defaults)?.folder
+        .resolvingSymlinksInPath().standardizedFileURL.path == other.resolvingSymlinksInPath().standardizedFileURL.path)
     try RestoreDestination(selected: folder).remember(for: item, asDefault: false, defaults: defaults)
-    #expect(try RestoreDestination.suggested(for: item, defaults: defaults)?.folder.path == folder.path)
+    #expect(try RestoreDestination.suggested(for: item, defaults: defaults)?.folder
+        .resolvingSymlinksInPath().standardizedFileURL.path == folder.resolvingSymlinksInPath().standardizedFileURL.path)
     #expect(try RestoreDestination.suggested(for: second, defaults: defaults) == nil)
     defaults.set(Data([0]), forKey: "restore.\(item.accountKey).original.\(item.id.uuidString)")
     #expect(throws: (any Error).self) { try RestoreDestination.suggested(for: item, defaults: defaults) }

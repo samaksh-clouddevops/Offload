@@ -227,13 +227,14 @@ private func directory() throws -> URL {
     #expect(!exported.needsRepair)
     #expect(try Data(contentsOf: record) == before)
     let reopened = try RecoveryCatalog(root: records, account: account)
-    let remembered = try #require(RestoreDestination.saved(for: item, in: reopened))
+    let remembered = try #require(try RestoreDestination.saved(for: item, in: reopened))
     let same = try RestorePlan(m, into: remembered, mode: .saveLocally)
     #expect(same.result == .identical)
     let downloads = await drive.downloads
     let local = try await engine.save(item, using: same, catalog: reopened)
     #expect(local.alreadyLocal)
-    #expect(local.url.path == result.url.path)
+    #expect(local.url.resolvingSymlinksInPath().standardizedFileURL.path ==
+            result.url.resolvingSymlinksInPath().standardizedFileURL.path)
     try Data([7]).write(to: result.url)
     await #expect(throws: ArchiveFailure.self) { try await engine.save(item, using: same, catalog: reopened) }
     #expect(await drive.downloads == downloads)

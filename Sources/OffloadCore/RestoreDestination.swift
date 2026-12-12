@@ -24,14 +24,21 @@ public struct RestoreDestination: Sendable {
         var options: URL.BookmarkResolutionOptions = [.withoutUI, .withoutMounting]
         if bookmark.scoped { options.insert(.withSecurityScope) }
         let url = try URL(resolvingBookmarkData: bookmark.data, options: options, relativeTo: nil, bookmarkDataIsStale: &stale)
-        try require(!stale && url.path == bookmark.path, "The saved folder changed. Select it again.")
+        let resolvedPath = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let savedPath = URL(fileURLWithPath: bookmark.path, isDirectory: true)
+            .standardizedFileURL.resolvingSymlinksInPath().path
+        try require(!stale && resolvedPath == savedPath, "The saved folder changed. Select it again.")
         folder = url
         requiresScope = bookmark.scoped
         self.isDefault = isDefault
         self.savedName = savedName
         let access = try start()
         defer { if access { folder.stopAccessingSecurityScopedResource() } }
-        _ = try RestoreFolder(folder)
+        let identity = try RestoreFolder(folder)
+        if let device = bookmark.device, let inode = bookmark.inode {
+            try require(Int64(identity.device) == device && Int64(identity.inode) == inode,
+                        "The saved folder changed. Select it again.")
+        }
     }
 
     func start() throws -> Bool {
@@ -46,6 +53,8 @@ public struct RestoreDestination: Sendable {
         let path: String
         let scoped: Bool
         let data: Data
+        let device: Int64?
+        let inode: Int64?
     }
 
     private static func key(for item: BackupSummary, original: Bool) -> String {
@@ -61,11 +70,12 @@ public struct RestoreDestination: Sendable {
     private func bookmark() throws -> Bookmark {
         let access = try start()
         defer { if access { folder.stopAccessingSecurityScopedResource() } }
-        _ = try RestoreFolder(folder)
+        let identity = try RestoreFolder(folder)
         // Ad-hoc, non-sandboxed builds can lack the security-scoped bookmark entitlement.
         let scoped = try? folder.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
         let data = try scoped ?? folder.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-        return Bookmark(path: folder.path, scoped: scoped != nil, data: data)
+        return Bookmark(path: folder.path, scoped: scoped != nil, data: data,
+                        device: Int64(identity.device), inode: Int64(identity.inode))
     }
 
     func retryData() throws -> Data { try PropertyListEncoder().encode(bookmark()) }
