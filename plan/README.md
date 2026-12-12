@@ -1,0 +1,23 @@
+# Offload implementation plans
+
+These documents are the implementation handoff for the Offload repository. They distinguish current behavior from target design, set phase completion gates and define how a separate implementation agent can deliver changes for review.
+
+## Documents
+
+- [Product roadmap](ROADMAP.md) defines scope, priority, delivery phases and exit criteria.
+- [Architecture and data model](ARCHITECTURE.md) defines module boundaries, persistence, state transitions, credential handling and safety requirements.
+- [Verification plan](TEST_PLAN.md) defines automated tests, live Drive checks and release gates.
+
+## Repository baseline
+
+The repository currently contains a SwiftUI macOS app, a recursive local scanner, SQLite root snapshots, deterministic file recommendations, Google OAuth and Drive upload/restore paths. The archive path supports resumable transfers, SHA-256 verification and JSON recovery manifests. The restore path validates manifests, stages downloads and installs with an exclusive rename. Local removal is disabled.
+
+The current catalog uses JSON recovery manifests and a pending-operation property list alongside SQLite scan snapshots. The relational schema in the architecture document is a target design, not a claim about current implementation. The six existing Swift Testing tests pass. A live temporary-project archive and restore also succeeded and its original and restored file hashes matched.
+
+After the live test, Cloud Archive showed “Could not read the Offload Keychain item” and an unconnected sign-in view. Resolve Keychain access and connected-state continuity in the packaged app. Test from the app UI across relaunches and after packaging updates. The moved temporary test folder gained a Finder .DS_Store file, which was absent from the restored copy. Recheck the fixture with that generated metadata excluded or create a fresh temporary fixture before claiming a complete tree comparison.
+
+## Coordination
+
+The implementation agent owns application changes, relevant tests, build and code commits or pull requests. Keep OAuth secrets, account tokens, user file names and file contents out of Git and logs. Report exact test commands and distinguish simulated coverage from live account verification.
+
+The review agent pulls the implementation branch, checks the diff, runs the applicable plan checks and reports what was verified. No local cleanup feature is authorized by this plan.
