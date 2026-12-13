@@ -39,6 +39,55 @@ public actor CloudWorkspace {
         return try catalog(for: account).snapshot()
     }
 
+    public func projectRecords(account key: String, reconcile: Bool = false) throws -> [ProjectArchive] {
+        guard let account = try GoogleLogin.cachedAccount(), account.key == key else {
+            throw ArchiveFailure.reason("Google account changed.")
+        }
+        let catalog = try catalog(for: account)
+        if reconcile {
+            try begin(); defer { busy = false }
+            let snapshot = try catalog.snapshot(), book = try snapshot.loadTransfers()
+            for record in try catalog.projects() where record.state != .archived {
+                try Task.checkCancellation()
+                guard let item = snapshot.versions.first(where: { $0.id == record.id }) else { continue }
+                let grant = book.jobs.last { $0.id == record.job }?.input?.grant
+                try catalog.reconcileProject(item, grant: grant)
+            }
+        }
+        return try catalog.projects()
+    }
+
+    #if OFFLOAD_LOCAL_CLEANUP
+    public func reviewRemoval(_ item: BackupSummary, selected: URL, stamp: ScanStamp, scope: URL) async throws -> ArchiveRemoval {
+        try begin(); defer { busy = false }
+        let catalog = try await verifiedCatalog()
+        let access = scope.startAccessingSecurityScopedResource(), write = selected.startAccessingSecurityScopedResource()
+        defer {
+            if access { scope.stopAccessingSecurityScopedResource() }
+            if write { selected.stopAccessingSecurityScopedResource() }
+        }
+        return try await ArchiveRemoval.prepare(item, selected: selected, stamp: stamp, scope: scope,
+                                                catalog: catalog, engine: ArchiveEngine(service: drive))
+    }
+
+    public func moveToTrash(_ review: ArchiveRemoval, acknowledged: Bool) async throws {
+        try begin(); defer { busy = false }
+        let catalog = try await verifiedCatalog(), snapshot = try catalog.snapshot()
+        guard let item = snapshot.versions.first(where: { $0.id == review.record.id }),
+              review.record.account == catalog.account.key else { throw ArchiveFailure.reason("Google account changed.") }
+        let access = review.scope.startAccessingSecurityScopedResource(), write = review.selected.startAccessingSecurityScopedResource()
+        defer {
+            if access { review.scope.stopAccessingSecurityScopedResource() }
+            if write { review.selected.stopAccessingSecurityScopedResource() }
+        }
+        let manifest = try catalog.manifest(for: item)
+        try review.record.validate(manifest, account: catalog.account.key)
+        try await catalog.verifyRemote(manifest, using: ArchiveEngine(service: drive))
+        try require(try await drive.account().key == catalog.account.key, "Google account changed.")
+        try review.commit(in: catalog, acknowledged: acknowledged, trash: MacProjectTrash())
+    }
+    #endif
+
     public func previewOrganization(_ selection: DriveSelection, account: String) async throws -> OrganizationPreview {
         try begin(); defer { busy = false }
         let catalog = try await verifiedCatalog()
@@ -82,13 +131,13 @@ public actor CloudWorkspace {
                                            inventory: plan.inventory, protected: try catalog.protectedOrganizationIDs())
         try await plan.apply(using: &store, undo: undo) { try journal.write($0) }
     }
-    public func review(_ urls: [URL], under scope: URL? = nil,
+    public func review(_ urls: [URL], under scope: URL? = nil, project: ProjectArchiveReview? = nil,
                        inspection: @escaping @Sendable (InspectionProgress) -> Void = { _ in }) async throws -> BackupBatch {
         try begin(); defer { busy = false }
         let catalog = try await verifiedCatalog()
         let access = scope?.startAccessingSecurityScopedResource() == true
         defer { if access { scope?.stopAccessingSecurityScopedResource() } }
-        return try ArchiveEngine(service: drive, inspection: inspection).review(urls, account: catalog.account, protected: catalog.support)
+        return try ArchiveEngine(service: drive, inspection: inspection).review(urls, account: catalog.account, protected: catalog.support, project: project)
     }
 
     public func scheduledInput(_ rule: BackupSchedule, account: String, previous: BackupInput?,
@@ -116,6 +165,7 @@ public actor CloudWorkspace {
         }
         let inventory = try engine.inventory(url)
         try input.validate(inventory)
+        try input.project?.recheck(url)
         // A crash can occur after publishing a manifest but before finishing the queue entry.
         let snapshot = try catalog.snapshot()
         for id in [job.id, previous].compactMap({ $0 }) {
@@ -124,6 +174,7 @@ public actor CloudWorkspace {
             progress(TransferUpdate(.verifying, 0, "Checking existing version"))
             if manifest.name == url.lastPathComponent, try await engine.reusable(manifest, inventory: inventory, catalog: catalog) {
                 try input.validate(engine.inventory(url))
+                try catalog.recordProject(job, manifest: manifest, at: url)
                 return id
             }
             try require(id != job.id, "An incomplete version already exists. Review a new backup.")
@@ -142,6 +193,7 @@ public actor CloudWorkspace {
         let result = try await engine.archive(url, operation: job.id, parent: parent, manifestParent: manifests,
                                               catalog: catalog.directory, reviewed: input, date: job.created,
                                               series: job.series, progress: progress)
+        try catalog.recordProject(job, manifest: result, at: url)
         return result.id
     }
     public func check(_ item: BackupSummary, source: BackupGrant?, verifyDrive: Bool,
@@ -156,7 +208,9 @@ public actor CloudWorkspace {
         do {
             if verifyDrive {
                 do {
-                    try await catalog.verifyRemote(catalog.manifest(for: item), using: ArchiveEngine(service: drive))
+                    let manifest = try catalog.manifest(for: item)
+                    try catalog.project(item.id)?.validate(manifest, account: catalog.account.key)
+                    try await catalog.verifyRemote(manifest, using: ArchiveEngine(service: drive))
                     remote = Date()
                 } catch let error as URLError where error.code == .fileDoesNotExist {
                     // Preserve local availability separately from missing Drive receipts.
@@ -206,11 +260,16 @@ public actor CloudWorkspace {
         if plan.result == .identical { catalog = try localCatalog(for: item) }
         else { catalog = try await verifiedCatalog() }
         try require(catalog.account.key == item.accountKey, "Google account changed.")
+        try catalog.project(item.id)?.validate(plan.manifest, account: catalog.account.key)
         let reservation = plan.result == .identical ? nil : BackupPolicy.beginOutput(plan.target)
         var installed = false
         defer { if let reservation { BackupPolicy.endOutput(reservation, installed: installed) } }
         let result = try await ArchiveEngine(service: drive).save(item, using: plan, catalog: catalog, progress: progress)
         installed = true
+        if plan.mode == .saveLocally && !result.needsRepair {
+            // An installed copy stays a success even if the library needs reconciliation on reopen.
+            try? catalog.reconcileProject(item, grant: nil)
+        }
         return result
     }
     public func outputConflicts(_ rule: BackupSchedule, account: String, forget: String? = nil) throws -> [String] {

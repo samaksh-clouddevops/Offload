@@ -2,7 +2,8 @@ import Testing
 import Foundation
 @testable import OffloadCore
 
-private actor MemoryDrive: ArchiveService {
+actor MemoryDrive: RecoverySource {
+    func list(query: String) -> [String] { [] }
     var files = [String:Data]()
     var corrupt = false
     var refuse = false

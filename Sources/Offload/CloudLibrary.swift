@@ -26,6 +26,9 @@ import CryptoKit
     }
     private var inspectionID: UUID?
     private(set) var checks: [UUID: BackupCheck] = [:]
+    private(set) var projects = [ProjectArchive]()
+    private(set) var projectIssue: String?
+    private(set) var projectVerification = [UUID: Date]()
     private var plans: [UUID: RestorePlan] = [:]
     private var lastWrite = Date.distantPast
     private var lastPinCheck = Date.distantPast
@@ -67,6 +70,7 @@ import CryptoKit
         signedIn = try await cloud.connected()
         let next = signedIn ? try await cloud.cachedCatalog() : nil
         if catalog?.accountKey != next?.accountKey || next == nil {
+            projects = []; projectVerification = [:]; projectIssue = nil
             book = nil; checks = [:]; plans = [:]; saved = nil; retry = nil; stale = true
             unsavedHistory = false; unreadableHistory = false
             do { book = try next?.loadTransfers() }
@@ -74,6 +78,25 @@ import CryptoKit
         }
         catalog = next
         accountUnavailable = false
+        await loadProjects()
+    }
+
+    func loadProjects(reconcile: Bool = false) async {
+        guard let account = catalog?.accountKey else { return }
+        do {
+            let records = try await cloud.projectRecords(account: account, reconcile: reconcile)
+            guard catalog?.accountKey == account else { return }
+            projects = records; projectIssue = nil
+        } catch {
+            if catalog?.accountKey == account && !Task.isCancelled { projectIssue = error.localizedDescription }
+        }
+    }
+
+    func verified(_ project: ProjectArchive, at now: Date) -> Bool {
+        guard !stale, signedIn, !accountUnavailable, historyWarning == nil, projectIssue == nil,
+              catalog?.accountKey == project.account, item(project.id) != nil,
+              let date = checks[project.id]?.remoteVerified ?? projectVerification[project.id] else { return false }
+        return now >= date && now.timeIntervalSince(date) < BackupCheck.lifetime
     }
 
     func recoverHistory(reset: Bool) {
@@ -121,11 +144,12 @@ import CryptoKit
 
     func refresh() async throws {
         status = "Refreshing Google Drive backups…"
-        stale = true; checks = checks.filter { $0.value.remoteVerified == nil }
+        stale = true; projectVerification = [:]; checks = checks.filter { $0.value.remoteVerified == nil }
         let skipped = try await cloud.recover()
         // First sign-in loads a new account and resets its state before we mark it fresh.
         try await reload()
         stale = skipped > 0
+        await loadProjects(reconcile: true)
         status = skipped == 0 ? "Catalog refreshed." : "Skipped \(skipped) invalid or conflicting Drive records."
     }
 
@@ -139,13 +163,13 @@ import CryptoKit
                 try await operation()
                 if status == label { status = "" }
             } catch {
-                if error is URLError { stale = true; checks = [:] }
+                if error is URLError { stale = true; checks = [:]; projectVerification = [:] }
                 status = Task.isCancelled || error is CancellationError ? "Cancelled." : error.localizedDescription
             }
             self.inspectionID = nil
             do { try await reload() }
             catch {
-                accountUnavailable = true; signedIn = false
+                accountUnavailable = true; signedIn = false; projects = []; projectVerification = [:]
                 catalog = nil; book = nil; checks = [:]; saved = nil; retry = nil; stale = true; status = error.localizedDescription
             }
             job = nil
@@ -255,7 +279,18 @@ import CryptoKit
                 self.finish(entry, state: state, detail: detail, version: nil)
                 throw error
             }
+            if !entry.upload, let remote = self.checks[version]?.remoteVerified,
+               self.projects.contains(where: { $0.id == version }) {
+                self.projectVerification[version] = remote
+            }
             self.checks[version] = nil
+            if let source = entry.input?.project {
+                let verified = Date()
+                self.projectVerification[version] = verified
+                self.checks[version] = await Task.detached(priority: .utility) {
+                    source.completedCheck(version: version, verified: verified)
+                }.value
+            }
             if entry.upload { self.status = "Backup verified. See Transfers for individual results." }
             self.finish(entry, state: .complete, detail: version != entry.id && entry.upload ? "Unchanged · verified" : "Verified", version: version)
         }
@@ -361,7 +396,7 @@ import CryptoKit
             let start = ProcessInfo.processInfo.systemUptime
             var verified = 0, unavailable = 0, failures = [String]()
             if drive {
-                for item in items { self.checks[item.id] = nil }
+                for item in items { self.checks[item.id] = nil; self.projectVerification[item.id] = nil }
             }
             defer { if drive { self.persistOutcome() } }
             // Check newer versions last so old versions of the same path don't mask them.
@@ -379,6 +414,9 @@ import CryptoKit
             let elapsed = Int(ProcessInfo.processInfo.systemUptime - start)
             self.status = "\(drive ? "Drive" : "Local") check: \(verified) verified · \(unavailable) unavailable · \(failures.count) failed · \(elapsed)s"
             if let first = failures.first { self.status += " · \(first)" }
+            if items.contains(where: { item in self.projects.contains { $0.id == item.id && $0.state != .archived } }) {
+                await self.loadProjects(reconcile: true)
+            }
         }
     }
 

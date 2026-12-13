@@ -57,6 +57,8 @@ struct MediaGrid: View {
 struct ProjectLibrary: View {
     let files: [IndexedFile]
     let reviews: [String: ProjectReview]
+    let families: [String: [RevisionFamily]]
+    let snapshot: Snapshot
     let root: URL?
     @Binding var upload: BackupSelection?
     let canUpload: Bool
@@ -69,9 +71,15 @@ struct ProjectLibrary: View {
             .font(.callout).foregroundStyle(.secondary)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
+                ProjectRecords()
                 ForEach(groups.keys.sorted(), id: \.self) { path in
                     if let members = groups[path], let review = reviews[path] {
-                        project(path, members, review).padding(16).guideSurface(tint: .purple)
+                        VStack(alignment: .leading, spacing: 10) {
+                            project(path, members, review)
+                            ProjectPanel(folder: URL(fileURLWithPath: path, isDirectory: true), review: review,
+                                         families: families[path] ?? [], snapshot: snapshot, root: root,
+                                         upload: $upload, canUpload: canUpload)
+                        }.padding(16).guideSurface(tint: .purple)
                     }
                 }
             }.padding(4)
@@ -101,9 +109,6 @@ struct ProjectLibrary: View {
                 }.workspaceButton(prominent: true)
                 if CloudLibrary.shared.catalog == nil {
                     Button("Connect Google Drive…") { visit(WorkspaceRoute(page: .cloud)) }.workspaceButton()
-                } else {
-                    Button("Back Up Entire Folder…") { upload = BackupSelection(urls: [folder], scope: root, location: .music) }
-                        .workspaceButton().disabled(!canUpload)
                 }
             }
             Text("Folder backup includes unfiltered and hidden files. Keep the local project until dependencies are checked.").font(.caption)

@@ -2,6 +2,12 @@
 
 **Planning baseline:** `57805f7` plus the local scanner and SwiftUI build fixes. This is a feature plan and acceptance contract, not an implementation or live Drive result. It extends [Next Implementation](NEXT_IMPLEMENTATION.md), [UI acceptance](UI_ACCEPTANCE.md), [Music Projects](UI_SCREENS.md), and the existing archive/restore workflow. Keep remote deletion and automatic local cleanup out of scope.
 
+## Local implementation status
+
+Revision review and complete-folder archive confirmation use the existing account-specific transfer queue. A local project receipt binds the archive version to the reviewed tree and dependency warnings. The Drive recovery manifest remains portable. Virtual project records are separate from the scan index; signed-out views do not expose another account’s names or paths. Refresh Backups and use **Verify in Drive** when current evidence is unavailable.
+
+The real Trash adapter and its two-step UI are excluded from normal builds. In a gated build a fresh folder selection, catalog refresh, live verification and unchanged local inventory are required. Unresolved required paths, hard links, active transfers, overlapping schedules, Keep on This Mac or any account pin block the operation. Uncertain moves require inspection, never automatic replay. A move invalidates prior scan totals; rescan to rebuild them. See the [tracker](IMPLEMENTATION_TRACKER.md) for tests and outstanding gates.
+
 ## User problems shown in the screenshots
 
 1. Storage Explorer lists many similarly named FL Studio revisions one row at a time. A filename or nearby timestamp does not tell the user whether two files are byte-identical, which revisions belong together, what they should retain, or what can safely be archived.

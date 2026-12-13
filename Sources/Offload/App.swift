@@ -39,11 +39,13 @@ struct Workspace: View {
     @State private var compared = Set<String>()
     @State private var previewScope: URL?
     @AppStorage("restoreScope") private var restoreScope = true
+    @AppStorage("projectScanInvalidation") private var invalidation = 0.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var message = ""
     @State private var worker: Task<Snapshot,Error>?
     @State private var preview: URL?
     @State private var duplicates: [[Entry]] = []
+    @State private var comparisonMessage = ""
     @State private var hashing = false
     @State private var upload: BackupSelection?
     private let library = CloudLibrary.shared
@@ -57,10 +59,12 @@ struct Workspace: View {
         Binding(get: { page }, set: { if let next = $0, next != page { visit(WorkspaceRoute(page: next)) } })
     }
     private func visit(_ next: WorkspaceRoute) {
+        upload = nil
         back = Array((back + [route]).suffix(32)); forward = []; route = next
         preview = nil
     }
     private func navigate(_ previous: Bool) {
+        upload = nil
         if previous, let next = back.popLast() { forward.append(route); route = next }
         else if !previous, let next = forward.popLast() { back.append(route); route = next }
         preview = nil
@@ -90,56 +94,50 @@ struct Workspace: View {
     private func releasePreview() {
         previewScope?.stopAccessingSecurityScopedResource(); previewScope = nil
     }
+    @ViewBuilder private var pageContent: some View {
+        if page == .cloud { CloudView() }
+        else if page == .transfers { TransfersView() }
+        else if page == .projects && snapshot == nil {
+            ScrollView { ProjectRecords() }
+            Button("Scan Folder…", action: choose).disabled(busy)
+        } else if page == .analysis {
+            StorageDashboard(root: root, snapshot: snapshot, survey: $survey, trail: $route.trail, explore: explore).id(snapshot?.date)
+        } else if let snapshot {
+            if page != .overview && page != .recommendations {
+                Text(root?.path ?? "").foregroundStyle(.secondary).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+            }
+            if worker != nil { Label("Showing the previous completed scan", systemImage: "clock") }
+            if page == .overview || page == .recommendations {
+                GuidedHome(snapshot: snapshot, root: root, page: destination, choose: choose, busy: busy) { group, filter in
+                    var next = WorkspaceRoute(page: .explorer, group: group)
+                    next.query.members = group?.members
+                    if !filter.isEmpty { next.query.kinds = [filter] }
+                    visit(next)
+                }.id(snapshot.date)
+            } else if page == .duplicates {
+                Button("Compare same-sized files") { compare(snapshot) }.disabled(busy)
+                if hashing { ProgressView("Comparing file contents…") }
+                if !comparisonMessage.isEmpty { Text(comparisonMessage).foregroundStyle(.secondary) }
+                duplicateBrowser
+            } else {
+                Explorer(snapshot: snapshot, root: root, route: $route, upload: $upload,
+                         message: $message, preview: showPreview, visit: visit, refresh: refresh,
+                         canRefresh: canRefresh).id(page).id(snapshot.date).disabled(worker != nil)
+            }
+        } else {
+            ScanPanel(page: page, root: root, scanning: worker != nil, progress: message, choose: choose,
+                      openBackups: { destination.wrappedValue = .cloud }) {
+                if let worker { worker.cancel() } else { scanMac() }
+            }
+        }
+    }
+
     var body: some View {
         NavigationSplitView {
             WorkspaceSidebar(page: destination)
         } detail: {
             VStack(alignment:.leading,spacing:16) {
-                if page == .cloud { CloudView() }
-                else if page == .transfers { TransfersView() }
-                else if page == .analysis {
-                    StorageDashboard(root: root, snapshot: snapshot, survey: $survey, trail: $route.trail, explore: explore).id(snapshot?.date)
-                } else if let snapshot {
-                    if page != .overview && page != .recommendations {
-                        Text(root?.path ?? "").foregroundStyle(.secondary).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
-                    }
-                    if worker != nil { Label("Showing the previous completed scan", systemImage: "clock") }
-                    if page == .overview || page == .recommendations {
-                        GuidedHome(snapshot: snapshot, root: root, page: destination, choose: choose, busy: busy) { group, filter in
-                            var next = WorkspaceRoute(page: .explorer, group: group)
-                            next.query.members = group?.members
-                            if !filter.isEmpty { next.query.kinds = [filter] }
-                            visit(next)
-                        }.id(snapshot.date)
-                    } else if page == .duplicates {
-                        Button("Compare same-sized files") {
-                            hashing = true; compared = []
-                            let folder = root
-                            Task {
-                                defer { hashing = false }
-                                do {
-                                    duplicates = try await Task.detached(priority:.utility) {
-                                        let access = folder?.startAccessingSecurityScopedResource() == true
-                                        defer { if access { folder?.stopAccessingSecurityScopedResource() } }
-                                        return try DuplicateDetector.groups(snapshot.entries)
-                                    }.value
-                                    message = "\(duplicates.count) byte-identical groups. Shared APFS extents may reduce reclaimable space."
-                                } catch { message = error.localizedDescription }
-                            }
-                        }.disabled(hashing || worker != nil)
-                        if hashing { ProgressView("Comparing file contents…") }
-                        duplicateBrowser
-                    } else {
-                        Explorer(snapshot: snapshot, root: root, route: $route, upload: $upload,
-                                 message: $message, preview: showPreview, visit: visit, refresh: refresh,
-                                 canRefresh: canRefresh).id(page)
-                    }
-                } else {
-                    ScanPanel(page: page, root: root, scanning: worker != nil, progress: message, choose: choose,
-                              openBackups: { destination.wrappedValue = .cloud }) {
-                        if let worker { worker.cancel() } else { scanMac() }
-                    }
-                }
+                pageContent
                 Spacer()
                 HStack {
                     if !message.isEmpty && (snapshot != nil || worker == nil) { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
@@ -155,7 +153,15 @@ struct Workspace: View {
             }.padding(16).quickLookPreview($preview).navigationTitle(page.rawValue)
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: page)
         }.sheet(item: $upload) { BackupReview(selection: $0) }
+        .onChange(of: page) {
+            upload = nil
+            if worker == nil { message = "" }
+        }
         .onChange(of: preview) { if preview == nil { releasePreview() } }
+        .onChange(of: invalidation) {
+            worker?.cancel(); invalidateHistory(); snapshot = nil; duplicates = []; comparisonMessage = ""
+            message = "Rescan to update local storage totals."
+        }
         .onChange(of: route.selected) { preview = nil }
         .onDisappear { releasePreview() }
         .onChange(of: library.catalog?.accountKey) {
@@ -222,10 +228,28 @@ struct Workspace: View {
     }
 
     private func invalidateHistory() {
-        if upload?.guided != nil { upload = nil }
+        upload = nil
         back = []; forward = []; preview = nil; route.selected = []; route.anchor = nil; compared = []
         if route.group != nil { route = WorkspaceRoute(page: .recommendations) }
         if route.projectScope != nil { route = WorkspaceRoute(page: .projects) }
+    }
+
+    private func compare(_ scan: Snapshot) {
+        hashing = true; compared = []; duplicates = []; comparisonMessage = ""
+        let folder = root
+        Task {
+            defer { hashing = false }
+            do {
+                let matches = try await Task.detached(priority: .utility) {
+                    let access = folder?.startAccessingSecurityScopedResource() == true
+                    defer { if access { folder?.stopAccessingSecurityScopedResource() } }
+                    return try DuplicateDetector.groups(scan.entries, includeLinks: true)
+                }.value
+                guard root == folder, snapshot?.date == scan.date else { return }
+                duplicates = matches
+                comparisonMessage = "\(matches.count) byte-identical groups. Shared APFS extents may reduce reclaimable space."
+            } catch { comparisonMessage = error.localizedDescription }
+        }
     }
 
     @ViewBuilder private var duplicateBrowser: some View {
@@ -244,6 +268,9 @@ struct Workspace: View {
                                 }
                             }
                             row(file)
+                            if members.first(where: { $0.identity == file.identity })?.id != file.id {
+                                Label("Hard link", systemImage: "link").font(.caption)
+                            }
                         }
                     }
                     if compared.count == 2, compared.isSubset(of: members.map(\.id)) {
@@ -322,6 +349,7 @@ struct Workspace: View {
         let db: Index
         do { db = try database() }
         catch { message = error.localizedDescription; return }
+        upload = nil; comparisonMessage = ""
         route.selected = []; duplicates = []; compared = []; message = "Scanning…"
         let task = Task.detached(priority:.utility) {
             let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -337,7 +365,9 @@ struct Workspace: View {
             defer { worker = nil }
             do {
                 let saved = try await task.value
+                guard saved.date.timeIntervalSince1970 > invalidation else { return }
                 invalidateHistory(); snapshot = saved; message = "Scan complete."
+                if !library.projects.isEmpty { await library.loadProjects(reconcile: true) }
             }
             catch { message = task.isCancelled ? "Scan cancelled." : error.localizedDescription }
         }

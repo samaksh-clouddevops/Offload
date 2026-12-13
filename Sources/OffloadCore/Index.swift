@@ -2,6 +2,7 @@ import Foundation
 import UniformTypeIdentifiers
 import SQLite3
 import CryptoKit
+import Synchronization
 
 public struct Entry: Codable, Identifiable, Hashable, Sendable {
     public var id: String { url.path }
@@ -24,6 +25,27 @@ public struct Snapshot: Codable, Sendable {
     public let skipped: Int
     public let date: Date
     public internal(set) var history: ScanHistory? = nil
+    public internal(set) var scan: ScanStamp? = nil
+}
+
+/// Optional so old snapshots remain readable without borrowing a new volume's identity.
+public struct ScanStamp: Codable, Sendable {
+    public let generation: UUID
+    public let scope: String
+    public let identity: String?
+    public let policy: Int
+    public let coverage: ScanCoverage
+
+    struct Publication: Sendable { var started: UUID?; var committed: UUID? }
+    static let publications = Mutex([String: Publication]())
+
+    public var current: Bool {
+        policy == 1 && identity != nil && Self.publications.withLock { $0[scope]?.committed == generation }
+    }
+
+    public func validate(_ root: URL) throws {
+        guard current, root.path == scope, Scanner.location(root) == identity else { throw Index.OutdatedScan() }
+    }
 }
 
 public enum Scanner {
@@ -51,41 +73,74 @@ public enum Scanner {
 
     public static func scan(_ root: URL, progress: @Sendable (Int) -> Void = {_ in}) throws -> Snapshot {
         guard safe(root), root.standardizedFileURL.path == root.resolvingSymlinksInPath().standardizedFileURL.path else { throw CocoaError(.fileReadNoPermission) }
-        let identity = location(root)
+        let identity = location(root), generation = UUID(), started = Date()
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &directory), directory.boolValue,
+              FileManager.default.isReadableFile(atPath: root.path) else { throw CocoaError(.fileReadNoPermission) }
+        ScanStamp.publications.withLock { $0[root.path, default: .init()].started = generation }
         let keys: Set<URLResourceKey> = [.isDirectoryKey,.isPackageKey,.isSymbolicLinkKey,.isRegularFileKey,.fileSizeKey,.totalFileAllocatedSizeKey,.contentModificationDateKey,.creationDateKey,.contentAccessDateKey,.contentTypeKey,.isUbiquitousItemKey]
-        var entries = [Entry](), skipped = 0, projects = Set<URL>()
-        guard let walk = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles], errorHandler: { _,_ in skipped += 1; return true }) else { throw CocoaError(.fileReadNoPermission) }
+        var entries = [Entry](), attempt = ScanCoverage.Attempt(), projects = Set<String>()
+        let errors = Mutex((rootFailed: false, denied: 0, unreadable: 0))
+        guard let walk = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles], errorHandler: { url, error in
+            errors.withLock { state in
+                if url.path == root.path { state.rootFailed = true; return false }
+                if (error as? CocoaError)?.code == .fileReadNoPermission { state.denied += 1 }
+                else { state.unreadable += 1 }
+                return !Task.isCancelled
+            }
+        }) else { throw CocoaError(.fileReadNoPermission) }
         for case let url as URL in walk {
             try Task.checkCancellation()
-            if root.path == "/", let top = url.pathComponents.dropFirst().first, ["dev","usr","bin","sbin","opt","cores","etc","var","tmp","home","net"].contains(top) { walk.skipDescendants(); skipped += 1; continue }
-            guard safe(url), let v = try? url.resourceValues(forKeys: keys), v.isSymbolicLink != true, v.isUbiquitousItem != true else { walk.skipDescendants(); skipped += 1; continue }
+            let blocked = root.path == "/" && ["dev","usr","bin","sbin","opt","cores","etc","var","tmp","home","net"].contains(url.pathComponents.dropFirst().first ?? "")
+            guard !blocked, safe(url) else { walk.skipDescendants(); try attempt.record(.skipped(.policyExclusion)); continue }
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else {
+                let reason: ScanCoverage.Reason = errno == EACCES || errno == EPERM ? .accessDenied : .unreadableMetadata
+                walk.skipDescendants(); try attempt.record(.skipped(reason)); continue
+            }
+            if info.st_mode & S_IFMT == S_IFLNK { walk.skipDescendants(); try attempt.record(.skipped(.symbolicLink)); continue }
+            guard let v = try? url.resourceValues(forKeys: keys) else { walk.skipDescendants(); try attempt.record(.skipped(.unreadableMetadata)); continue }
+            if v.isSymbolicLink == true { walk.skipDescendants(); try attempt.record(.skipped(.symbolicLink)); continue }
             let ext = url.pathExtension.lowercased()
+            if v.isUbiquitousItem == true || info.st_flags & UInt32(SF_DATALESS) != 0 || ext == "icloud" {
+                walk.skipDescendants(); try attempt.record(.skipped(.providerPlaceholder)); continue
+            }
             if v.isDirectory == true {
-                if ext == "logicx" { projects.insert(url) }
-                else if v.isPackage == true { walk.skipDescendants() }
+                if ext == "logicx" { projects.insert(url.path) }
+                else if v.isPackage == true { walk.skipDescendants(); try attempt.record(.skipped(.policyExclusion)) }
                 continue
             }
-            guard v.isRegularFile == true, !["sqlite","db","sqlite-wal","sqlite-shm","icloud"].contains(ext) else { continue }
+            guard v.isRegularFile == true, !["sqlite","db","sqlite-wal","sqlite-shm"].contains(ext) else { try attempt.record(.skipped(.policyExclusion)); continue }
+            guard let size = v.fileSize else { try attempt.record(.skipped(.unreadableMetadata)); continue }
+            try attempt.record(.indexed(bytes: Int64(size)))
             let daw = ["flp","als","logicx"].contains(ext)
-            if daw { projects.insert(url.deletingLastPathComponent()) }
+            if daw { projects.insert(url.deletingLastPathComponent().path) }
             let t = v.contentType
             let cat = daw ? "DAW sessions" : ["pkg","dmg"].contains(ext) ? "Installers" : t?.conforms(to: .image) == true ? "Images" : t?.conforms(to: .movie) == true ? "Video" : t?.conforms(to: .audio) == true ? "Audio" : t?.conforms(to: .archive) == true ? "Archives" : t?.conforms(to: .text) == true || ext == "pdf" ? "Documents" : "Other"
-            var info = stat()
-            guard lstat(url.path, &info) == 0 else { skipped += 1; continue }
-            entries.append(Entry(url:url,size:Int64(v.fileSize ?? 0),allocated:Int64(v.totalFileAllocatedSize ?? 0),modified:v.contentModificationDate,created:v.creationDate,accessed:v.contentAccessDate,category:cat,type:t?.identifier ?? "",project:nil,identity:"\(info.st_dev)-\(info.st_ino)"))
+            entries.append(Entry(url:url,size:Int64(size),allocated:Int64(v.totalFileAllocatedSize ?? 0),modified:v.contentModificationDate,created:v.creationDate,accessed:v.contentAccessDate,category:cat,type:t?.identifier ?? "",project:nil,identity:"\(info.st_dev)-\(info.st_ino)"))
             if entries.count.isMultiple(of: 256) { progress(entries.count) }
         }
         try Task.checkCancellation()
-        let grouped = entries.map { e in
+        let failures = errors.withLock { $0 }
+        guard !failures.rootFailed else { throw CocoaError(.fileReadNoPermission) }
+        for _ in 0..<failures.denied { try attempt.record(.skipped(.accessDenied)) }
+        for _ in 0..<failures.unreadable { try attempt.record(.skipped(.unreadableMetadata)) }
+        guard let coverage = attempt.finish(.finished) else { throw CocoaError(.fileReadUnknown) }
+        let grouped = try entries.map { e in
+            try Task.checkCancellation()
             var parent = e.url.deletingLastPathComponent()
             while parent.path != "/" {
-                if projects.contains(parent) { return Entry(url:e.url,size:e.size,allocated:e.allocated,modified:e.modified,created:e.created,accessed:e.accessed,category:e.category,type:e.type,project:parent.path,identity:e.identity) }
+                if projects.contains(parent.path) { return Entry(url:e.url,size:e.size,allocated:e.allocated,modified:e.modified,created:e.created,accessed:e.accessed,category:e.category,type:e.type,project:parent.path,identity:e.identity) }
                 if parent.path == root.path { break }
                 parent.deleteLastPathComponent()
             }
             return e
         }
-        var result = Snapshot(entries:grouped, skipped:skipped,date:Date())
+        guard started.timeIntervalSince1970 > UserDefaults.standard.double(forKey: "projectScanInvalidation") else {
+            throw Index.OutdatedScan()
+        }
+        var result = Snapshot(entries:grouped, skipped:coverage.skippedLocations,date:Date())
+        result.scan = ScanStamp(generation: generation, scope: root.path, identity: identity, policy: 1, coverage: coverage)
         if let identity {
             guard identity == location(root) else { throw CocoaError(.fileReadUnknown) }
             result.history = try ScanHistory(location: identity, snapshot: result)
@@ -135,17 +190,31 @@ public actor Index {
         let copy = unsafeBitCast(-1,to:sqlite3_destructor_type.self)
         guard sqlite3_bind_text(s,1,root.path,-1,copy) == SQLITE_OK, data.withUnsafeBytes({sqlite3_bind_blob64(s,2,$0.baseAddress,UInt64($0.count),copy)}) == SQLITE_OK, sqlite3_step(s) == SQLITE_DONE else { throw CocoaError(.fileWriteUnknown) }
         try Task.checkCancellation()
-        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+        if let scan = updated.scan {
+            guard root.path == scan.scope, Scanner.location(root) == scan.identity else { throw OutdatedScan() }
+        }
+        try ScanStamp.publications.withLock { registry in
+            try Task.checkCancellation()
+            if let scan = updated.scan, registry[root.path]?.started != scan.generation { throw OutdatedScan() }
+            guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+            registry[root.path, default: .init()].committed = updated.scan?.generation
+        }
         committed = true
         return updated
     }
     public func load(_ root: URL) throws -> Snapshot? {
         let db = try connection(); defer { sqlite3_close(db) }
         let saved = try read(Snapshot.self, from: db, root: root)
+        if let saved, saved.date.timeIntervalSince1970 <= UserDefaults.standard.double(forKey: "projectScanInvalidation") { return nil }
         if let identity = saved?.history?.location {
             let access = root.startAccessingSecurityScopedResource()
             defer { if access { root.stopAccessingSecurityScopedResource() } }
             guard Scanner.location(root) == identity else { throw CocoaError(.fileReadNoSuchFile) }
+        }
+        if let scan = saved?.scan, scan.scope == root.path, scan.identity == saved?.history?.location {
+            ScanStamp.publications.withLock { registry in
+                if registry[root.path]?.committed == nil { registry[root.path, default: .init()].committed = scan.generation }
+            }
         }
         return saved
     }
@@ -162,21 +231,52 @@ public actor Index {
 }
 
 public enum DuplicateDetector {
-    public static func groups(_ files: [Entry]) throws -> [[Entry]] {
+    public enum Evidence: Equatable, Sendable {
+        case match(String), sharedIdentity, different, unchecked
+    }
+
+    public static func compare(_ members: [Entry]) throws -> [String: Evidence] {
+        var result = [String: Evidence](), hashes = [SHA256.Digest: [Entry]]()
+        for member in members {
+            try Task.checkCancellation()
+            result[member.id] = .unchecked
+            do {
+                if let value = try digest(member) { hashes[value, default: []].append(member) }
+            } catch is CancellationError { throw CancellationError() }
+            catch { continue }
+        }
+        for group in hashes.values {
+            var seen = Set<String>()
+            let independent = Set(group.map(\.identity)).count
+            for file in group {
+                if !seen.insert(file.identity).inserted { result[file.id] = .sharedIdentity }
+                else if independent > 1, let other = group.first(where: { $0.identity != file.identity }) {
+                    result[file.id] = .match(other.id)
+                } else if hashes.count > 1 { result[file.id] = .different }
+            }
+        }
+        return result
+    }
+
+    public static func groups(_ files: [Entry], includeLinks: Bool = false) throws -> [[Entry]] {
         var matches = [[Entry]]()
         for bucket in Dictionary(grouping:files,by: \.size).values where bucket.count > 1 {
             var hashes = [SHA256.Digest:[Entry]]()
             var seen = Set<String>()
-            for file in bucket where seen.insert(file.identity).inserted {
+            for file in bucket where includeLinks || seen.insert(file.identity).inserted {
                 try Task.checkCancellation()
                 guard let digest = try digest(file) else { continue }
                 hashes[digest,default:[]].append(file)
             }
-            matches += hashes.values.filter { $0.count > 1 }
+            matches += hashes.values.filter { Set($0.map(\.identity)).count > 1 }.map { $0.sorted { $0.id < $1.id } }
         }
-        return matches.sorted { $0[0].size > $1[0].size }
+        return matches.sorted { $0[0].size == $1[0].size ? $0[0].id < $1[0].id : $0[0].size > $1[0].size }
     }
     private static func digest(_ file: Entry) throws -> SHA256.Digest? {
+        let url = URL(fileURLWithPath: file.id, isDirectory: false)
+        guard url.resolvingSymlinksInPath().path == file.id, let info = try RestoreFolder.info(url),
+              RestoreFolder.isLocal(url, info), let modified = file.modified,
+              try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate == modified else { return nil }
         let fd = open(file.url.path,O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         let handle = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
@@ -188,7 +288,9 @@ public enum DuplicateDetector {
             try Task.checkCancellation()
             hash.update(data:data)
         }
-        guard fstat(fd,&after) == 0, before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { return nil }
+        guard fstat(fd,&after) == 0, before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec,
+              let current = try RestoreFolder.info(url), current.st_dev == after.st_dev, current.st_ino == after.st_ino,
+              current.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, current.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { return nil }
         return hash.finalize()
     }
 }

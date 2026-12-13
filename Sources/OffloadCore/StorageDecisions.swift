@@ -83,7 +83,7 @@ public struct ProjectReview: Sendable {
         var dates = [String: Date](), uncertain = Set<String>()
         for item in sessions {
             let family = Self.family(item)
-            guard let date = item.entry.modified else { uncertain.insert(family); continue }
+            guard let date = item.entry.chronology else { uncertain.insert(family); continue }
             if dates[family] == date { uncertain.insert(family) }
             dates[family] = max(dates[family] ?? date, date)
         }
@@ -92,10 +92,8 @@ public struct ProjectReview: Sendable {
 
     private static func family(_ item: IndexedFile) -> String {
         let url = item.entry.url
-        let stem = url.deletingPathExtension().lastPathComponent.lowercased()
-        let base = stem.replacingOccurrences(of: "[ _.-]+(v[0-9]+|version[ _-]*[0-9]+|backup[ _-]*[0-9]*)$",
-                                            with: "", options: .regularExpression)
-        return item.project + "\u{0}" + url.pathExtension.lowercased() + "\u{0}" + (base.isEmpty ? stem : base)
+        let base = RevisionFamily.normalize(url.deletingPathExtension().lastPathComponent)
+        return [item.project, item.parent, url.pathExtension.lowercased(), base].joined(separator: "\u{0}")
     }
 
     public func assessment(_ file: IndexedFile) -> String {

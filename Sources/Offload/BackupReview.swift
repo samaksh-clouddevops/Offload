@@ -66,6 +66,7 @@ struct BackupSelection: Identifiable {
     var scope: URL? = nil
     var automatic = false
     var guided: GuidedSelection?
+    var project: ProjectArchiveReview?
     var location: BackupLocation = .standard
 
     @MainActor static func choose(automatic: Bool = false) -> Self? {
@@ -101,6 +102,9 @@ struct BackupReview: View {
             if let guided = selection.guided {
                 Text(guided.group.explanation).foregroundStyle(.secondary)
                 Text("\(guided.entries.count) selected · Offload managed backups · Keep local originals")
+            }
+            if let project = selection.project {
+                Text("Entire project · " + project.folder.path).textSelection(.enabled)
             }
             ScrollView {
             VStack(alignment: .leading, spacing: 10) {
@@ -139,6 +143,9 @@ struct BackupReview: View {
                     }
                     ForEach(batch.skipped, id: \.self) { Text("Skipped: " + $0).foregroundStyle(.orange) }
                 }.frame(minHeight: 155, idealHeight: 200)
+                if let project = batch.items.first?.project {
+                    ProjectInventory(source: project)
+                }
                 Text("\(selection.urls.count) selected roots · \(batch.items.reduce(0) { $0 + $1.files }) files · \(batch.skipped.count) skipped. Originals stay on this Mac.")
                 if selection.automatic {
                     if finalReview {
@@ -184,6 +191,12 @@ struct BackupReview: View {
             defer { confirming = false }
             do {
                 let reviewed = locations
+                if let project = selection.project {
+                    let task = Task.detached(priority: .userInitiated) { try project.approve(batch) }
+                    try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+                    guard project.scan.current, library.catalog?.accountKey == project.account,
+                          !library.stale else { throw GuidedSelection.Changed() }
+                }
                 let approvals = try await selection.guided?.approve(batch, scope: selection.scope, locations: reviewed, library: library)
                 try Task.checkCancellation()
                 guard !cancelled, library.job == nil, library.historyWarning == nil else { return }
@@ -197,7 +210,7 @@ struct BackupReview: View {
             if let warning = library.historyWarning { issue = warning; return }
             let start = ProcessInfo.processInfo.systemUptime
             do {
-                let result = try await CloudWorkspace.shared.review(selection.urls, under: selection.scope) { event in
+                let result = try await CloudWorkspace.shared.review(selection.urls, under: selection.scope, project: selection.project) { event in
                     Task { @MainActor in progress = event }
                 }
                 try Task.checkCancellation()
@@ -211,5 +224,25 @@ struct BackupReview: View {
             catch is CancellationError { return }
             catch { issue = error.localizedDescription }
         }
+    }
+}
+
+struct ProjectInventory: View {
+    let source: ProjectSource
+    var body: some View {
+        ForEach(source.warnings, id: \.self) { warning in Text(warning).foregroundStyle(.orange) }
+        if !source.required.isEmpty {
+            DisclosureGroup("Required local paths (\(source.required.count))") {
+                Text(source.required.joined(separator: "\n")).textSelection(.enabled)
+            }
+        }
+        Text("Included paths · including hidden items and empty folders").font(.headline)
+        List(source.rows) { row in
+            HStack {
+                Text(row.id).textSelection(.enabled)
+                Spacer()
+                Text(row.bytes.map(bytes) ?? (row.empty ? "Empty folder" : "Folder")).foregroundStyle(.secondary)
+            }
+        }.frame(height: 180)
     }
 }

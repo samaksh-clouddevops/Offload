@@ -55,6 +55,7 @@ public struct BackupInput: Codable, Sendable, Identifiable {
     public let files: Int
     public let folder: Bool
     public let fingerprint: Data
+    public let project: ProjectSource?
 
     static func fingerprint(_ members: [Member]) throws -> Data {
         let encoder = JSONEncoder()
@@ -67,8 +68,9 @@ public struct BackupInput: Codable, Sendable, Identifiable {
         return Data(SHA256.hash(data: try encoder.encode(inventory)))
     }
 
-    init(grant: BackupGrant, members: [Member]) throws {
+    init(grant: BackupGrant, members: [Member], project: ProjectSource? = nil) throws {
         self.grant = grant
+        self.project = project
         fingerprint = try Self.fingerprint(members)
         folder = members.first?.digest == nil
         files = members.count { $0.digest != nil }
@@ -106,7 +108,7 @@ public struct BackupBatch: Sendable {
 }
 
 extension ArchiveEngine {
-    func review(_ urls: [URL], account: DriveAccount, protected: URL) throws -> BackupBatch {
+    func review(_ urls: [URL], account: DriveAccount, protected: URL, project: ProjectArchiveReview? = nil) throws -> BackupBatch {
         var items = [BackupInput](), skipped = [String]()
         for url in BackupBatch.roots(urls) {
             try Task.checkCancellation()
@@ -115,7 +117,12 @@ extension ArchiveEngine {
             do {
                 try BackupPolicy.check(url, protected: protected, automatic: false)
                 let grant = try BackupGrant(url)
-                items.append(try BackupInput(grant: grant, members: inventory(url)))
+                if let project {
+                    let source = try project.inspect(urls, account: account.key, inspection: inspection)
+                    items.append(try BackupInput(grant: grant, members: source.members, project: source))
+                } else {
+                    items.append(try BackupInput(grant: grant, members: inventory(url)))
+                }
             } catch is CancellationError { throw CancellationError() }
             catch { skipped.append("\(url.path): \(error.localizedDescription)") }
         }

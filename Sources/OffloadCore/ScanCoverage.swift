@@ -1,10 +1,10 @@
 /// Aggregate observations only. A skipped directory counts once, not once per descendant.
-public struct ScanCoverage: Equatable, Sendable {
+public struct ScanCoverage: Equatable, Sendable, Codable {
     public enum Status: Sendable {
         case withinPolicy, accessGaps, unknown
     }
 
-    public enum Reason: Hashable, Sendable {
+    public enum Reason: String, Hashable, Sendable, Codable, CaseIterable {
         case policyExclusion, symbolicLink, providerPlaceholder, accessDenied, unreadableMetadata
     }
 

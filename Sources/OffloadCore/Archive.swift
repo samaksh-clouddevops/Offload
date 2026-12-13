@@ -136,6 +136,10 @@ struct ArchiveEngine {
         try Self.localInventory(root, inspection: inspection)
     }
     static func localInventory(_ root: URL, inspection: (InspectionProgress) -> Void = { _ in }) throws -> [Member] {
+        try localInventory(root, inspection: inspection, observe: { _ in })
+    }
+    static func localInventory(_ root: URL, inspection: (InspectionProgress) -> Void,
+                               observe: (stat) -> Void) throws -> [Member] {
         var result = [Member]()
         let start = ProcessInfo.processInfo.systemUptime
         var last = start, files = 0, bytes: Int64 = 0
@@ -165,10 +169,13 @@ struct ArchiveEngine {
                 files += 1
             }
             report(url)
-            result.append(Member(path:path,size:dir ? 0 : Int64(v.fileSize ?? 0),modified:modified,digest:digest,remote:nil))
+            observe(info)
+            result.append(Member(path:path,size:dir ? 0 : info.st_size,modified:modified,digest:digest,remote:nil))
             if dir {
                 for child in try FileManager.default.contentsOfDirectory(at:url,includingPropertiesForKeys:nil).sorted(by:{ $0.path < $1.path }) {
-                    try visit(child,path:path+[child.lastPathComponent])
+                    do { try visit(child,path:path+[child.lastPathComponent]) }
+                    catch is CancellationError { throw CancellationError() }
+                    catch { throw ArchiveFailure.reason("\(child.lastPathComponent): \(error.localizedDescription)") }
                 }
             }
             guard let after = try RestoreFolder.info(url), after.st_dev == info.st_dev, after.st_ino == info.st_ino,

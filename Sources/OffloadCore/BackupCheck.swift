@@ -109,10 +109,26 @@ struct CheckedFile: Sendable {
     }
 }
 
+extension ProjectSource {
+    /// The upload just rechecked these identities and verified the entire remote manifest.
+    public func completedCheck(version: UUID, verified: Date) -> BackupCheck {
+        var files = [String: CheckedFile]()
+        for (member, identity) in zip(members, identities) where member.digest != nil {
+            let path = root + "/" + member.path.joined(separator: "/")
+            files[path] = CheckedFile(identity: "\(identity.device)-\(identity.inode)", bytes: member.size,
+                                      allocated: 0, links: identity.links, modified: member.modified)
+        }
+        return BackupCheck(version: version, path: root, local: .identical, remoteVerified: verified,
+                           checked: verified, files: files)
+    }
+}
+
 extension RecoveryCatalog {
     func inspect(_ item: BackupSummary, grant: BackupGrant?, remote: Date?,
                  inspection: (InspectionProgress) -> Void = { _ in }) throws -> BackupCheck {
         let manifest = try manifest(for: item)
+        let receipt = try project(item.id)
+        let original = receipt?.state == .archived ? receipt?.source : nil
         var path = grant?.path
         var files = [String: CheckedFile]()
         func result(_ local: BackupCheck.Local) -> BackupCheck {
@@ -121,7 +137,7 @@ extension RecoveryCatalog {
         }
         do {
             let root: URL, scope: URL, active: Bool
-            if let destination = try RestoreDestination.saved(for: item, in: self), let name = destination.savedName {
+            if original == nil, let destination = try RestoreDestination.saved(for: item, in: self), let name = destination.savedName {
                 scope = destination.folder
                 root = scope.appendingPathComponent(name, isDirectory: false)
                 path = root.path
@@ -137,7 +153,14 @@ extension RecoveryCatalog {
             }
             guard RestoreFolder.isLocal(root, info) else { return result(.unavailable) }
             // Unlike a conflict preview, an inaccessible tree cannot be classified as changed.
-            let inventory = try ArchiveEngine.localInventory(root, inspection: inspection)
+            let inventory: [Member]
+            if let original {
+                let current = try ProjectSource(folder: root, required: original.required, inspection: inspection)
+                guard current == original else { return result(.changed) }
+                inventory = current.members
+            } else {
+                inventory = try ArchiveEngine.localInventory(root, inspection: inspection)
+            }
             let expected = Dictionary(uniqueKeysWithValues: manifest.members.map { ($0.path, $0) })
             guard inventory.count == expected.count else { return result(.changed) }
             for member in inventory {

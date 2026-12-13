@@ -16,6 +16,8 @@ import Foundation
     #expect(snapshot.entries.allSatisfy { $0.project == $0.url.deletingLastPathComponent().path })
     let db = Index(path:root.appendingPathComponent("index.sqlite").path)
     let saved = try await db.save(snapshot,root:music)
+    #expect(saved.scan?.coverage.reasons?[.symbolicLink] == 1)
+    #expect(saved.scan?.coverage.indexedBytes == 3)
     #expect(try await db.load(music)?.entries == snapshot.entries)
     let file = music.appendingPathComponent("Bass.wav")
     try Data([4, 5]).write(to: file)
@@ -34,6 +36,12 @@ import Foundation
     await #expect(throws: CancellationError.self) { try await interrupted.value }
     let reopened = Index(path: root.appendingPathComponent("index.sqlite").path)
     let cached = try await reopened.load(music)
+    #expect(cached?.scan?.generation == next.scan?.generation)
+    #expect(saved.scan?.current == false)
+    let superseded = try Scanner.scan(music)
+    _ = try Scanner.scan(music)
+    await #expect(throws: Index.OutdatedScan.self) { try await reopened.save(superseded, root: music) }
+    #expect(throws: (any Error).self) { try Scanner.scan(file) }
     #expect(cached?.entries == next.entries)
     #expect(cached?.history?.points.map(\.bytes) == updated.history?.points.map(\.bytes))
 }
@@ -49,4 +57,6 @@ import Foundation
     let groups = try DuplicateDetector.groups(Scanner.scan(root).entries)
     #expect(groups.count == 1)
     #expect(groups.first?.count == 2)
+    let expanded = try DuplicateDetector.groups(Scanner.scan(root).entries, includeLinks: true)
+    #expect(expanded.first?.map(\.url.lastPathComponent) == ["linked", "one", "two"])
 }

@@ -159,6 +159,13 @@ public struct TransferBook: Codable, Sendable {
 extension BackupCatalog {
     private var journal: URL { directory.appendingPathComponent("transfers.plist") }
 
+    // A live removal review must not turn active transfers into interrupted ones as startup does.
+    func removalHistory() throws -> TransferBook {
+        let book = try PropertyListDecoder().decode(TransferBook.self, from: Data(contentsOf: journal))
+        try require(book.account == accountKey && book.jobs.allSatisfy { $0.account == accountKey }, "Account changed.")
+        return book
+    }
+
     public func loadTransfers() throws -> TransferBook {
         guard try RestoreFolder.info(journal) != nil else { return TransferBook(account: accountKey) }
         return try decodeTransfers(Data(contentsOf: journal))

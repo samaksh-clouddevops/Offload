@@ -23,6 +23,7 @@ struct Explorer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var files = [IndexedFile]()
     @State private var projects = [String: ProjectReview]()
+    @State private var families = [String: [RevisionFamily]]()
     @State private var loaded: Revision?
     @State private var issue: String?
     @State private var clock = Date()
@@ -58,9 +59,11 @@ struct Explorer: View {
         let selection = FileSelection(visible: ready ? files : [], ids: route.selected)
         VStack(alignment: .leading, spacing: 8) {
             controls
+            if ready && route.page == .explorer { versionGroups }
             if let issue { ContentUnavailableView(issue, systemImage: "exclamationmark.triangle") }
             else if !ready { ProgressView("Filtering indexed files…").frame(maxWidth: .infinity, maxHeight: .infinity) }
             else if files.isEmpty {
+                if route.page == .projects { ScrollView { ProjectRecords() } }
                 emptyResults
             } else {
                 content(selection)
@@ -177,30 +180,35 @@ struct Explorer: View {
 
     private func load(_ current: Revision) async {
         issue = nil
-        let checks = library.checks, snapshot = self.snapshot
+        let checks = library.checks, snapshot = self.snapshot, scope = root
         do {
             if !current.query.text.isEmpty { try await Task.sleep(for: .milliseconds(130)) }
             let now = Date()
             let task = Task.detached(priority: .userInitiated) {
                 let rows = try current.query.results(snapshot, checks: checks, pins: current.pins, now: now)
                 var reviews = [String: ProjectReview]()
-                if current.query.collection == .projects && !rows.isEmpty {
+                var families = [String: [RevisionFamily]]()
+                if (current.query.collection == .projects || current.query.collection == .all) && !rows.isEmpty {
                     // Filtering must not hide a newer session or pin from a project's assessment.
-                    let paths = Set(rows.map(\.project))
+                    let paths = Set(rows.compactMap(\.entry.project))
                     var all = ExplorerQuery(); all.collection = .projects; all.sort = []
                     let members = try all.results(snapshot, checks: checks, pins: current.pins, now: now)
                     for (path, group) in Dictionary(grouping: members, by: \.project) where paths.contains(path) {
                         try Task.checkCancellation()
                         reviews[path] = ProjectReview(members: group)
+                        if let scope {
+                            let related = try RevisionFamily.groups(group.map(\.entry), under: scope)
+                            if !related.isEmpty { families[path] = related }
+                        }
                     }
                 }
-                return (rows, reviews)
+                return (rows, reviews, families)
             }
-            let (rows, reviews) = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+            let (rows, reviews, related) = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
             try Task.checkCancellation()
             guard current == revision else { return }
             route.selected.formIntersection(rows.lazy.map(\.id))
-            files = rows; projects = reviews; loaded = current
+            files = rows; projects = reviews; families = related; loaded = current
             let expiry = checks.values.flatMap { [$0.checked, $0.remoteVerified].compactMap { $0 } }
                 .map { $0.addingTimeInterval(BackupCheck.lifetime) }.filter { $0 > now }.min()
             if let expiry {
@@ -208,6 +216,26 @@ struct Explorer: View {
                 if !Task.isCancelled { clock = Date() }
             }
         } catch { if !Task.isCancelled { issue = error.localizedDescription } }
+    }
+
+    @ViewBuilder private var versionGroups: some View {
+        let paths = route.projectScope.map { [$0] } ?? families.keys.sorted()
+        if !paths.isEmpty {
+            DisclosureGroup("Review versions · Whole projects, including filtered sessions") {
+                ScrollView {
+                    LazyVStack(alignment: .leading) {
+                        ForEach(paths, id: \.self) { path in
+                            if let review = projects[path] {
+                                Text(path).font(.headline).textSelection(.enabled)
+                                ProjectPanel(folder: URL(fileURLWithPath: path, isDirectory: true), review: review,
+                                             families: families[path] ?? [], snapshot: snapshot, root: root,
+                                             upload: $upload, canUpload: canUpload)
+                            }
+                        }
+                    }
+                }.frame(maxHeight: 240)
+            }
+        }
     }
 
     @ViewBuilder private var controls: some View {
@@ -255,7 +283,8 @@ struct Explorer: View {
 
     @ViewBuilder private func content(_ selection: FileSelection) -> some View {
         if route.page == .projects {
-            ProjectLibrary(files: files, reviews: projects, root: root, upload: $upload, canUpload: canUpload, visit: visit, preview: preview)
+            ProjectLibrary(files: files, reviews: projects, families: families, snapshot: snapshot,
+                           root: root, upload: $upload, canUpload: canUpload, visit: visit, preview: preview)
         } else {
             ScrollViewReader { reader in
                 Group {

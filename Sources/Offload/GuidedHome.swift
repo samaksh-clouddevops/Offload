@@ -67,6 +67,14 @@ struct GuidedHome: View {
                     Spacer()
                     Text(snapshot.date, format: .dateTime.month().day().year().hour().minute())
                 }.font(.callout).foregroundStyle(.secondary)
+                if let scan = snapshot.scan, scan.current, let reasons = scan.coverage.reasons {
+                    let counts = ScanCoverage.Reason.allCases.compactMap { reason in
+                        reasons[reason].map { "\(reason.rawValue): \($0)" }
+                    }
+                    Text((["\(scan.coverage.indexedFiles) indexed"] + counts).joined(separator: " · ")).font(.caption)
+                } else {
+                    Label("Historical results · Rescan to establish current coverage and folder identity.", systemImage: "clock")
+                }
                 if snapshot.skipped > 0 {
                     Label("\(snapshot.skipped) skipped or inaccessible. Results only include files Offload could scan.",
                           systemImage: "info.circle").font(.callout)

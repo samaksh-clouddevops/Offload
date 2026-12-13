@@ -16,11 +16,14 @@ Track each slice separately from the [target design](UI_SCREENS.md). “Local”
 | UI-8 / UI-9 | Local | Thumbnail grid, installer warnings and duplicate comparison. Check local-only previews, cache behavior, hard links and accessibility. |
 | UI-10 to UI-12 | Local | Commands, Settings, Help, opt-in menu bar and notifications, onboarding and icon generation. Verify permissions and packaged appearance. |
 | UI-13 | Open | Run [packaged acceptance](UI_ACCEPTANCE.md) and [core tests](TEST_PLAN.md) on the same revision. |
-| Revision families + project archive/cloud-only library | Planned | Follow [intelligent archive plan](INTELLIGENT_ARCHIVE_AND_CLOUD_ONLY.md) and new UI-14–UI-16 gates. No local-removal action in current builds; future removal requires a separate verified archive, explicit confirmation and macOS Trash recovery. |
+| Revision families + project archive/cloud-only library | Local; removal gated | [Archive plan](INTELLIGENT_ARCHIVE_AND_CLOUD_ONLY.md), UI-14–UI-16. Review versions, compare contents and confirm a whole-folder backup. A separate Trash review and the macOS Trash adapter are excluded unless `OFFLOAD_LOCAL_CLEANUP` is defined. No normal build defines it. |
 
 No local cleanup, remote deletion, new OAuth scope or automatic approval is part of this rollout.
 
 ## Local validation and handoff
+
+- Intelligent archive: Swift 6 parsed 77 source/test files in both default and `OFFLOAD_LOCAL_CLEANUP` configurations. On Windows, 14 isolated Swift Testing cases passed (revision grouping/cancellation, coverage and dependency evidence). A separate type-check of project review, receipts, backup checks and removal used stand-ins for platform services; it did not validate Apple APIs. The focused `swift test` invocation failed before discovery due to duplicate platform registration. The archive, simulated Trash and restore tests have not run. Do not count the earlier 75-test baseline as evidence for these edits.
+- On macOS run `swift test --filter 'revision|projectArchive|archiveRemoval|cloudOnly|scanAndRecover|duplicateContent'`, then the full suite, release build, packaging and signature checks. Tests use a temporary simulated Trash destination and memory Drive. Exercise both compile configurations on a disposable fixture before considering any gate change. The normal app must not offer local removal. No packaged or live Drive result yet.
 
 - Windows: Swift 6 parsed 55 source/test files and `Scripts/Icon.swift`. Shell syntax, embedded bundle ID and icon plist, local links and whitespace checks passed. A standalone Swift executable ran 17 isolated scenarios from `GuidedStorageTests` and `OrganizationTests`. A separate executable exercised the Drive preview adapter with in-memory responses in place of HTTP and account lookup. These checks did not run Swift Testing, build SwiftUI or access Google.
 - An isolated transfer property-list round trip also passed with stand-in source grants and inputs. It checked guided, scheduled and manual locations, reuse by destination, and pre-destination records defaulting to the managed root. The real bookmark and on-disk transfer tests still require macOS.
