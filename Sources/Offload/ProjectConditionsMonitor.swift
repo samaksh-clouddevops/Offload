@@ -23,7 +23,7 @@ import OffloadCore
            let source = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() {
             switch source as String {
             case kIOPSACPowerValue: battery = false
-            case kIOPSBatteryPowerValue, kIOPSUPSPowerValue: battery = true
+            case kIOPSBatteryPowerValue: battery = true
             default: break
             }
         }

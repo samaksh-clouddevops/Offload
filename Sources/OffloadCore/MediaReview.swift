@@ -8,14 +8,17 @@ public struct MediaReview: Sendable {
 
     public init(scope: URL, scan: ScanStamp, entries: [Entry]) {
         self.scope = scope; self.scan = scan
-        self.entries = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        self.entries = Dictionary(entries.map { (Scanner.pathIdentity($0.url), $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     func validate(_ url: URL) throws -> (Entry, [String]) {
         try scan.validate(scope)
         let fresh = URL(fileURLWithPath: url.path, isDirectory: false)
-        guard let entry = entries[url.path], ["Audio", "Images", "Video"].contains(entry.category),
-              fresh.standardizedFileURL.pathComponents.starts(with: scope.standardizedFileURL.pathComponents),
+        let path = Scanner.pathIdentity(fresh), root = Scanner.pathIdentity(scope)
+        let pathComponents = URL(fileURLWithPath: path).pathComponents
+        let rootComponents = URL(fileURLWithPath: root).pathComponents
+        guard let entry = entries[path], ["Audio", "Images", "Video"].contains(entry.category),
+              pathComponents.starts(with: rootComponents),
               Scanner.pathIdentity(fresh) == Scanner.pathIdentity(fresh.resolvingSymlinksInPath()),
               let info = try RestoreFolder.info(fresh), info.st_mode & S_IFMT == S_IFREG, RestoreFolder.isLocal(fresh, info),
               "\(info.st_dev)-\(info.st_ino)" == entry.identity, info.st_size == entry.size,
@@ -23,7 +26,7 @@ public struct MediaReview: Sendable {
               try fresh.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate == modified else {
             throw ArchiveFailure.reason("Media changed or is not local. Rescan before backup.")
         }
-        let relative = fresh.deletingLastPathComponent().standardizedFileURL.pathComponents.dropFirst(scope.standardizedFileURL.pathComponents.count)
+        let relative = pathComponents.dropLast().dropFirst(rootComponents.count)
         return (entry, Array(relative))
     }
 
