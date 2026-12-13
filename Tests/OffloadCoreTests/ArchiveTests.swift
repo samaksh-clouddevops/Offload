@@ -37,7 +37,7 @@ actor MemoryDrive: RecoverySource {
             try Data([99]).write(to: competingTarget, options: .withoutOverwriting)
             self.competingTarget = nil
         }
-        if interrupt { throw CancellationError() }
+        if interrupt { interrupt = false; throw CancellationError() }
     }
     func recovery() throws -> RecoveryManifest {
         let entry = try #require(files.first { $0.key.hasPrefix("manifest-") })

@@ -31,7 +31,8 @@ public struct BackupGrant: Codable, Sendable {
         var options: URL.BookmarkResolutionOptions = [.withoutUI, .withoutMounting]
         if scoped { options.insert(.withSecurityScope) }
         let url = try URL(resolvingBookmarkData: bookmark, options: options, relativeTo: nil, bookmarkDataIsStale: &stale)
-        try require(!stale && url.path == path, "Source moved or access expired. Select it again.")
+        try require(!stale && Scanner.pathIdentity(url) == Scanner.pathIdentity(URL(fileURLWithPath: path)), "Source moved or access expired. Select it again.")
+        try require(try Self.identity(url) == identity, "Source replaced. Select it again.")
         return url
     }
 

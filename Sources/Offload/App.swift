@@ -132,27 +132,21 @@ struct Workspace: View {
         }
     }
 
-    var body: some View {
+    var body: some View { workspaceScene }
+
+    private var workspaceScene: some View {
         NavigationSplitView {
             WorkspaceSidebar(page: destination)
         } detail: {
             VStack(alignment:.leading,spacing:16) {
                 pageContent
                 Spacer()
-                HStack {
-                    if !message.isEmpty && (snapshot != nil || worker == nil) { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
-                    Spacer()
-                    if page != .transfers, let active = library.transfers.first(where: { $0.state.active }) {
-                        Button { destination.wrappedValue = .transfers } label: {
-                            Label("\(active.state.rawValue.capitalized) · \(bytes(active.bytes)) / \(bytes(active.total))",
-                                  systemImage: active.upload ? "icloud.and.arrow.up" : "icloud.and.arrow.down")
-                                .monospacedDigit()
-                        }.workspaceButton().help("Show active transfer")
-                    }
-                }.font(.caption)
+                workspaceFooter
             }.padding(16).quickLookPreview($preview).navigationTitle(page.rawValue)
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: page)
-        }.sheet(item: $upload) { BackupReview(selection: $0) }
+        }
+        .task { await restoreSavedScope() }
+        .sheet(item: $upload) { BackupReview(selection: $0) }
         .onChange(of: page) {
             upload = nil
             if worker == nil { message = "" }
@@ -167,10 +161,22 @@ struct Workspace: View {
         .onChange(of: library.catalog?.accountKey) {
             upload = nil; invalidateHistory()
         }
-        .focusedSceneValue(\.workspaceActions, WorkspaceActions(choose: busy ? nil : choose, scan: busy ? nil : scanMac,
-            refresh: canRefresh ? refresh : nil, back: back.isEmpty ? nil : { navigate(true) },
-            forward: forward.isEmpty ? nil : { navigate(false) }, go: { destination.wrappedValue = $0 }))
-        .onAppear { library.open() }.toolbar {
+        .focusedSceneValue(\.workspaceActions, sceneActions)
+        .onAppear { library.open() }.toolbar { workspaceToolbar }
+    }
+
+    private var sceneActions: WorkspaceActions {
+        let chooseAction: (() -> Void)? = busy ? nil : { choose() }
+        let scanAction: (() -> Void)? = busy ? nil : { scanMac() }
+        let refreshAction: (() -> Void)? = canRefresh ? { refresh() } : nil
+        let backAction: (() -> Void)? = back.isEmpty ? nil : { navigate(true) }
+        let forwardAction: (() -> Void)? = forward.isEmpty ? nil : { navigate(false) }
+        let goAction: (SectionName) -> Void = { destination.wrappedValue = $0 }
+        return WorkspaceActions(choose: chooseAction, scan: scanAction, refresh: refreshAction,
+                                back: backAction, forward: forwardAction, go: goAction)
+    }
+
+    @ToolbarContentBuilder private var workspaceToolbar: some ToolbarContent {
             ToolbarItemGroup(placement: .navigation) {
                 ControlGroup {
                     Button("Back", systemImage: "chevron.backward") { navigate(true) }.disabled(back.isEmpty)
@@ -205,19 +211,26 @@ struct Workspace: View {
                 Button("Rescan",systemImage:"arrow.clockwise") { scan(root) }.disabled(hashing)
               }
             }
-        }.task {
-            guard restoreScope, root == nil else { return }
-            if UserDefaults.standard.bool(forKey:"wholeMac") {
-                let disk = URL(fileURLWithPath:"/",isDirectory:true); root = disk
-                await loadSnapshot(disk); return
-            }
-            guard let data = UserDefaults.standard.data(forKey:"folder") else { return }
-            do {
-                var stale = false
-                let url = try URL(resolvingBookmarkData:data,options:[.withSecurityScope,.withoutUI],relativeTo:nil,bookmarkDataIsStale:&stale)
-                guard !stale else { message = "Select the folder again to renew access."; return }
-                root = url; await loadSnapshot(url)
-            } catch { message = error.localizedDescription }
+    }
+
+    private func restoreSavedScope() async {
+        guard restoreScope, root == nil else { return }
+        if UserDefaults.standard.bool(forKey: "wholeMac") {
+            let disk = URL(fileURLWithPath: "/", isDirectory: true)
+            root = disk
+            await loadSnapshot(disk)
+            return
+        }
+        guard let data = UserDefaults.standard.data(forKey: "folder") else { return }
+        do {
+            var stale = false
+            let url = try URL(resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI],
+                              relativeTo: nil, bookmarkDataIsStale: &stale)
+            guard !stale else { message = "Select the folder again to renew access."; return }
+            root = url
+            await loadSnapshot(url)
+        } catch {
+            message = error.localizedDescription
         }
     }
     private func loadSnapshot(_ url: URL) async {
@@ -232,6 +245,31 @@ struct Workspace: View {
         back = []; forward = []; preview = nil; route.selected = []; route.anchor = nil; compared = []
         if route.group != nil { route = WorkspaceRoute(page: .recommendations) }
         if route.projectScope != nil { route = WorkspaceRoute(page: .projects) }
+    }
+
+    @ViewBuilder private var statusMessage: some View {
+        if !message.isEmpty && (snapshot != nil || worker == nil) {
+            Text(message).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+    }
+
+    private var workspaceFooter: some View {
+        HStack {
+            statusMessage
+            Spacer()
+            activeTransferButton
+        }
+        .font(.caption)
+    }
+
+    @ViewBuilder private var activeTransferButton: some View {
+        if page != .transfers, let active = library.transfers.first(where: { $0.state.active }) {
+            Button { destination.wrappedValue = .transfers } label: {
+                Label("\(active.state.rawValue.capitalized) · \(bytes(active.bytes)) / \(bytes(active.total))",
+                      systemImage: active.upload ? "icloud.and.arrow.up" : "icloud.and.arrow.down")
+                    .monospacedDigit()
+            }.workspaceButton().help("Show active transfer")
+        }
     }
 
     private func compare(_ scan: Snapshot) {

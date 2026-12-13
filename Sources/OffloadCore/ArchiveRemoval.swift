@@ -29,7 +29,9 @@ public struct ArchiveRemoval: Sendable {
         try Task.checkCancellation()
         let now = Date(), url = selected
         try stamp.validate(scope)
-        try require(url.path == record.source.root && url.pathComponents.starts(with: scope.pathComponents) &&
+        let selectedPath = Scanner.pathIdentity(url), scopePath = Scanner.pathIdentity(scope)
+        try require(selectedPath == Scanner.pathIdentity(URL(fileURLWithPath: record.source.root)) &&
+                    (selectedPath == scopePath || selectedPath.hasPrefix(scopePath.hasSuffix("/") ? scopePath : scopePath + "/")) &&
                     record.state == .archived && record.source.eligible && record.account == catalog.account.key &&
                     now >= verified && now.timeIntervalSince(verified) < BackupCheck.lifetime,
                     "The project or verification changed. Review a new archive.")

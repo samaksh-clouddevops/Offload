@@ -40,9 +40,10 @@ public struct ProjectSource: Codable, Sendable, Equatable {
 
     init(folder: URL, required: [String], inspection: (InspectionProgress) -> Void = { _ in }) throws {
         self.required = required
-        root = folder.path
-        try require(folder.isFileURL && root != "/" && folder.standardizedFileURL.path == root &&
-                    folder.resolvingSymlinksInPath().path == root, "Select the original local project folder, not a link.")
+        root = Scanner.pathIdentity(folder)
+        try require(folder.isFileURL && root != "/" &&
+                    Scanner.pathIdentity(URL(fileURLWithPath: root)) == Scanner.pathIdentity(folder) &&
+                    Scanner.pathIdentity(folder.resolvingSymlinksInPath()) == Scanner.pathIdentity(folder), "Select the original local project folder, not a link.")
         identity = try BackupGrant.identity(folder)
         var observed = [Identity]()
         let tree = try ArchiveEngine.localInventory(folder, inspection: inspection, observe: { st in
@@ -60,7 +61,7 @@ public struct ProjectSource: Codable, Sendable, Equatable {
     }
 
     func recheck(_ folder: URL) throws {
-        try require(root == folder.path && (try BackupGrant.identity(folder)) == identity,
+        try require(Scanner.pathIdentity(URL(fileURLWithPath: root)) == Scanner.pathIdentity(folder) && (try BackupGrant.identity(folder)) == identity,
                     "The selected folder was moved or replaced.")
         let current = try Self(folder: folder, required: required)
         try require(current == self, "Project paths, identities or contents changed. Review a new archive.")
@@ -92,7 +93,7 @@ public struct ProjectArchiveReview: Sendable {
         try Task.checkCancellation()
         guard batch.account == account, batch.items.count == 1, batch.skipped.isEmpty,
               let item = batch.items.first, item.folder, item.id == folder.path, let source = item.project,
-              source.root == folder.path, source.required == required, source.identity == item.grant.identity else {
+              source.root == Scanner.pathIdentity(folder), source.required == required, source.identity == item.grant.identity else {
             throw ArchiveFailure.reason("Review the complete project again. Nothing has been queued.")
         }
         let access = scope.startAccessingSecurityScopedResource()

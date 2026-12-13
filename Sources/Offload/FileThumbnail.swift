@@ -7,7 +7,7 @@ extension Entry {
     // Recheck the indexed identity and refuse dataless placeholders before asking Quick Look to read.
     var availableLocally: Bool {
         var info = stat()
-        guard url.isFileURL, url.resolvingSymlinksInPath().path == id,
+        guard url.isFileURL, Scanner.pathIdentity(url.resolvingSymlinksInPath()) == Scanner.pathIdentity(url),
               lstat(id, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
               info.st_flags & UInt32(SF_DATALESS) == 0, "\(info.st_dev)-\(info.st_ino)" == identity,
               let values = try? url.resourceValues(forKeys: [.isUbiquitousItemKey, .isReadableKey]),

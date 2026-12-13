@@ -50,6 +50,13 @@ public struct ScanStamp: Codable, Sendable {
 
 public enum Scanner {
     static let excluded = Set(["Library","System","Applications","private","Network","Volumes","node_modules","Keychains","Mobile Documents","CloudStorage","Audio Music Apps"])
+    /// Normalize macOS's equivalent /var and /private/var spellings without resolving other symlinks.
+    public static func pathIdentity(_ url: URL) -> String {
+        let path = url.standardizedFileURL.path
+        if path == "/private/var" { return "/var" }
+        if path.hasPrefix("/private/var/") { return String(path.dropFirst("/private".count)) }
+        return path
+    }
     static func safe(_ url: URL) -> Bool {
         func components(_ u: URL) -> [String] {
             var parts = u.pathComponents
@@ -59,6 +66,18 @@ public enum Scanner {
         let temp = components(FileManager.default.temporaryDirectory)
         let parts = components(url).starts(with:temp) ? Array(components(url).dropFirst(temp.count)) : Array(url.pathComponents.dropFirst())
         return !parts.contains { $0.hasPrefix(".") || excluded.contains($0) || $0.lowercased().hasSuffix(".app") }
+    }
+    private static func scopedURL(_ enumerated: URL, root: URL) -> URL? {
+        let path = enumerated.standardizedFileURL.pathComponents
+        let prefix = root.standardizedFileURL.pathComponents
+        guard prefix.count <= path.count else { return nil }
+        let match = (0...(path.count - prefix.count)).first { start in
+            Array(path[start..<(start + prefix.count)]) == prefix
+        }
+        guard let match else { return nil }
+        return path.dropFirst(match + prefix.count).reduce(root) { partial, component in
+            partial.appendingPathComponent(component)
+        }.standardizedFileURL
     }
     static func location(_ root: URL) -> String? {
         // Re-read the path, not potentially cached values on a bookmarked URL.
@@ -72,7 +91,7 @@ public enum Scanner {
     }
 
     public static func scan(_ root: URL, progress: @Sendable (Int) -> Void = {_ in}) throws -> Snapshot {
-        guard safe(root), root.standardizedFileURL.path == root.resolvingSymlinksInPath().standardizedFileURL.path else { throw CocoaError(.fileReadNoPermission) }
+        guard safe(root), pathIdentity(root) == pathIdentity(root.resolvingSymlinksInPath()) else { throw CocoaError(.fileReadNoPermission) }
         let identity = location(root), generation = UUID(), started = Date()
         var directory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: root.path, isDirectory: &directory), directory.boolValue,
@@ -92,7 +111,9 @@ public enum Scanner {
         for case let url as URL in walk {
             try Task.checkCancellation()
             let blocked = root.path == "/" && ["dev","usr","bin","sbin","opt","cores","etc","var","tmp","home","net"].contains(url.pathComponents.dropFirst().first ?? "")
-            guard !blocked, safe(url) else { walk.skipDescendants(); try attempt.record(.skipped(.policyExclusion)); continue }
+            guard !blocked, let scoped = scopedURL(url, root: root), safe(scoped) else {
+                walk.skipDescendants(); try attempt.record(.skipped(.policyExclusion)); continue
+            }
             var info = stat()
             guard lstat(url.path, &info) == 0 else {
                 let reason: ScanCoverage.Reason = errno == EACCES || errno == EPERM ? .accessDenied : .unreadableMetadata
@@ -106,7 +127,7 @@ public enum Scanner {
                 walk.skipDescendants(); try attempt.record(.skipped(.providerPlaceholder)); continue
             }
             if v.isDirectory == true {
-                if ext == "logicx" { projects.insert(url.path) }
+                if ext == "logicx" { projects.insert(scoped.path) }
                 else if v.isPackage == true { walk.skipDescendants(); try attempt.record(.skipped(.policyExclusion)) }
                 continue
             }
@@ -114,10 +135,10 @@ public enum Scanner {
             guard let size = v.fileSize else { try attempt.record(.skipped(.unreadableMetadata)); continue }
             try attempt.record(.indexed(bytes: Int64(size)))
             let daw = ["flp","als","logicx"].contains(ext)
-            if daw { projects.insert(url.deletingLastPathComponent().path) }
+            if daw { projects.insert(scoped.deletingLastPathComponent().path) }
             let t = v.contentType
             let cat = daw ? "DAW sessions" : ["pkg","dmg"].contains(ext) ? "Installers" : t?.conforms(to: .image) == true ? "Images" : t?.conforms(to: .movie) == true ? "Video" : t?.conforms(to: .audio) == true ? "Audio" : t?.conforms(to: .archive) == true ? "Archives" : t?.conforms(to: .text) == true || ext == "pdf" ? "Documents" : "Other"
-            entries.append(Entry(url:url,size:Int64(size),allocated:Int64(v.totalFileAllocatedSize ?? 0),modified:v.contentModificationDate,created:v.creationDate,accessed:v.contentAccessDate,category:cat,type:t?.identifier ?? "",project:nil,identity:"\(info.st_dev)-\(info.st_ino)"))
+            entries.append(Entry(url:scoped,size:Int64(size),allocated:Int64(v.totalFileAllocatedSize ?? 0),modified:v.contentModificationDate,created:v.creationDate,accessed:v.contentAccessDate,category:cat,type:t?.identifier ?? "",project:nil,identity:"\(info.st_dev)-\(info.st_ino)"))
             if entries.count.isMultiple(of: 256) { progress(entries.count) }
         }
         try Task.checkCancellation()
@@ -274,7 +295,7 @@ public enum DuplicateDetector {
     }
     private static func digest(_ file: Entry) throws -> SHA256.Digest? {
         let url = URL(fileURLWithPath: file.id, isDirectory: false)
-        guard url.resolvingSymlinksInPath().path == file.id, let info = try RestoreFolder.info(url),
+        guard Scanner.pathIdentity(url.resolvingSymlinksInPath()) == Scanner.pathIdentity(url), let info = try RestoreFolder.info(url),
               RestoreFolder.isLocal(url, info), let modified = file.modified,
               try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate == modified else { return nil }
         let fd = open(file.url.path,O_RDONLY | O_NOFOLLOW | O_NONBLOCK)

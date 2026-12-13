@@ -19,7 +19,8 @@ public struct ProjectArchive: Codable, Sendable, Identifiable, Equatable {
 
     /// A Drive receipt alone cannot establish that the original local project still matches.
     public func matchesOriginal(_ check: BackupCheck?, at now: Date) -> Bool {
-        guard state == .archived, let check, check.version == id, check.path == source.root else { return false }
+        guard state == .archived, let check, check.version == id, let path = check.path,
+              Scanner.pathIdentity(URL(fileURLWithPath: path)) == Scanner.pathIdentity(URL(fileURLWithPath: source.root)) else { return false }
         return check.status(at: now) == .backed && check.files.count == files
     }
 
@@ -65,7 +66,7 @@ extension RecoveryCatalog {
     func recordProject(_ job: Transfer, manifest: RecoveryManifest, at root: URL) throws {
         guard let input = job.input, let source = input.project else { return }
         try require(job.account == account.key && job.series == manifest.series && input.folder &&
-                    root.path == input.grant.path && root.lastPathComponent == manifest.name &&
+                    Scanner.pathIdentity(root) == Scanner.pathIdentity(URL(fileURLWithPath: input.grant.path)) && root.lastPathComponent == manifest.name &&
                     source.identity == input.grant.identity, "Review this project again.")
         try input.validate(manifest.members)
         try source.recheck(root)
@@ -98,7 +99,8 @@ extension RecoveryCatalog {
         guard var record = try project(item.id), record.state != .archived else { return }
         let manifest = try manifest(for: item)
         try record.validate(manifest, account: account.key)
-        if let grant, grant.identity == record.source.identity, grant.path == record.source.root,
+        if let grant, grant.identity == record.source.identity,
+           Scanner.pathIdentity(URL(fileURLWithPath: grant.path)) == Scanner.pathIdentity(URL(fileURLWithPath: record.source.root)),
            let root = try? grant.resolve(), let active = try? grant.start(root) {
             defer { if active { root.stopAccessingSecurityScopedResource() } }
             do {
