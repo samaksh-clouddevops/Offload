@@ -13,6 +13,8 @@ Use this as the sequence across [product phases](ROADMAP.md), [UI work packages]
 | 8 | Guided B · [Drive preview](DRIVE_ORGANIZATION.md) | Show authorized scope and exceptions, no writes. |
 | 9 | Guided C · reversible operations | Approvals, conflict detection, interruption, partial recovery and safe undo pass before enabling writes. |
 | 10–11 | UI-8/9 and UI-10–12 | Media, comparisons, commands, Settings and onboarding. Basic commands and accessibility accompany every earlier change. |
-| 12 | UI-13 · release | Apply [UI acceptance](UI_ACCEPTANCE.md) and [core gates](TEST_PLAN.md) with packaged evidence. |
+| 12 | Product 6 · [creator workflows](CREATOR_WORKFLOWS_AND_ACTIONS.md) | Transfer speed is measured; projects can be queued and multi-selected; restore targets the trusted original path; media/project backup is visible and opt-in where automatic; every recommendation has a concrete action. |
+| 13 | Product 6 · installer and local-space review | Move-to-Trash remains separate from backup, verifies each source, requires exact confirmation and passes recovery tests before the gate is enabled. |
+| 14 | UI-13 · release | Apply [UI acceptance](UI_ACCEPTANCE.md) and [core gates](TEST_PLAN.md) with packaged evidence, including the completed Product 6 checks. |
 
-**Out of scope:** local removal, Trash controls and remote deletion. Guided D's future destructive proposal is not authorized by this sequence. Changing a permission or enabling a cloud write is a separate product decision.
+**Not authorized by this sequence:** enabling local removal or remote deletion. Product 6 documents a future Trash-only proposal; it still needs a separate approval and must pass its safety gates. Changing a permission or enabling a cloud write is also a separate product decision.

@@ -2,6 +2,10 @@
 
 **Planning baseline:** `57805f7`. The latest commit delivered the A1 scan coverage and B1 project dependency models/tests; their packaged and live acceptance remains open. This plan extends the [product roadmap](ROADMAP.md); it does not replace the [UI delivery order](MASTER_ROADMAP.md) or mark any [release checks](UI_ACCEPTANCE.md) complete.
 
+## New request · creator workflows and concrete actions
+
+The seven requested improvements are specified in [Creator workflows, batch backup and direct actions](CREATOR_WORKFLOWS_AND_ACTIONS.md). Delivery order: transfer speed/profiling; durable project queue and multi-select; original-path restore; action-specific recommendations; media batch backup; opt-in automatic Music Project protection; then installer and other Trash actions after safety gates. Keep automatic backup opt-in and local removal separate from upload.
+
 ## New request · intelligent revisions and cloud-only projects
 
 The implementation contract for the latest user request is [Intelligent archive and cloud-only library](INTELLIGENT_ARCHIVE_AND_CLOUD_ONLY.md). It addresses the revision-heavy FL Studio list and missing project archive action shown in the screenshots. Implement its slices A–E in order: explain version families; open an exact folder archive review; bind removal to a fully verified archive and unchanged source; maintain an account-scoped cloud-only library row; then add the separately confirmed, Trash-only local removal and restore state.

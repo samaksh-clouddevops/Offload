@@ -17,6 +17,7 @@ Track each slice separately from the [target design](UI_SCREENS.md). “Local”
 | UI-10 to UI-12 | Local | Commands, Settings, Help, opt-in menu bar and notifications, onboarding and icon generation. Verify permissions and packaged appearance. |
 | UI-13 | Open | Run [packaged acceptance](UI_ACCEPTANCE.md) and [core tests](TEST_PLAN.md) on the same revision. |
 | Revision families + project archive/cloud-only library | Local; removal gated | [Archive plan](INTELLIGENT_ARCHIVE_AND_CLOUD_ONLY.md), UI-14–UI-16. Review versions, compare contents and confirm a whole-folder backup. A separate Trash review and the macOS Trash adapter are excluded unless `OFFLOAD_LOCAL_CLEANUP` is defined. No normal build defines it. |
+| Creator workflows, batch archive and direct recommendations | Planned | [New workflow plan](CREATOR_WORKFLOWS_AND_ACTIONS.md). Add measured transfer speed, queueable/multi-select projects, original-path restore, media backup, opt-in Music Project backup, installer Trash review and an action-specific CTA for every recommendation. Cleanup stays gated. |
 
 No local cleanup, remote deletion, new OAuth scope or automatic approval is part of this rollout.
 

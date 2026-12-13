@@ -7,6 +7,7 @@ These documents are the implementation handoff for the Offload repository. They 
 - [Product roadmap](ROADMAP.md) defines scope, priority, delivery phases and exit criteria.
 - [Next implementation plan](NEXT_IMPLEMENTATION.md) separates parallel scan and project work from build fixes, then sequences duplicate review, index updates and scheduled transfer preferences.
 - [Intelligent archive and cloud-only library](INTELLIGENT_ARCHIVE_AND_CLOUD_ONLY.md) specifies revision-family suggestions, whole-project Drive backup, separately reviewed local removal and a persistent cloud-only restore state.
+- [Creator workflows and direct actions](CREATOR_WORKFLOWS_AND_ACTIONS.md) specifies transfer speed, queued and multi-select project backups, installer review, media backup, opt-in Music Project protection, original-path restore and recommendation buttons.
 - [Architecture and data model](ARCHITECTURE.md) defines module boundaries, persistence, state transitions, credential handling and safety requirements.
 - [Verification plan](TEST_PLAN.md) defines automated tests, live Drive checks and release gates.
 - [Guided storage decisions](GUIDED_STORAGE_PLAN.md) defines the user journey for Drive archive candidates, Drive organization previews and local project-version review.

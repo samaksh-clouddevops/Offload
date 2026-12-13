@@ -17,6 +17,8 @@ Local cleanup is not part of this delivery and stays disabled. Archiving a verif
 
 The guided review, Drive reorganization and local version-retention experience is specified in [GUIDED_STORAGE_PLAN.md](GUIDED_STORAGE_PLAN.md). It requires explicit Drive scope decisions and separate approval for any local move to Trash.
 
+The requested creator workflows, transfer feedback, batch project backup, media backup, installer review and action-specific recommendations are sequenced in [CREATOR_WORKFLOWS_AND_ACTIONS.md](CREATOR_WORKFLOWS_AND_ACTIONS.md). This is a plan only; it does not enable automatic local removal.
+
 ## Phase 0 — Reproducible development
 
 Deliverables include a clean-checkout build/test path, reviewable commits, no credentials in source control and explicit live-test reporting.
@@ -50,6 +52,12 @@ This phase does not add deletion. A future cleanup proposal requires a new produ
 ## Phase 5 — Incremental maintenance and accessibility
 
 Add FSEvents with periodic reconciliation, optional menu bar status, notifications, user-defined schedules, transfer limits, network/battery handling, accessibility review and backup/restore documentation. Background behavior must be visible and limited to the app or an explicitly authorized login item. Automation can scan and recommend but cannot silently enable destructive behavior.
+
+## Phase 6 — Creator workflows and direct actions
+
+Deliver clear transfer rates and ETAs, persistent multi-project queueing, multi-select project backup, one-action restore to trusted original paths, and recommendations with a specific next action. Add batch media backup and opt-in automatic Music Project protection. Installer and media local removal remain separate, exact-item, Trash-only actions behind the shared safety gate.
+
+Exit when the acceptance checklist in [CREATOR_WORKFLOWS_AND_ACTIONS.md](CREATOR_WORKFLOWS_AND_ACTIONS.md) passes on the same packaged revision. Automatic backup is opt-in, restore never overwrites a different item, and backup completion never silently removes local files.
 
 ## Handoff and review
 

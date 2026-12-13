@@ -62,7 +62,7 @@ Show the reason, confidence, scope, indexed count and logical bytes for each gro
 | Verified coverage | Logical bytes of matching indexed paths with current local and Drive evidence, divided by indexed logical bytes in the same scope. | Label as verified share of indexed bytes. With no checks, unknown account, unreadable pin history or zero denominator, show unavailable, not 0% or 100%. |
 | Allocation for review | Conservative estimate from applicable core analysis. Do not add logical totals, duplicate groups and overlapping estimates together. | Explain APFS sharing, hard links, unresolved pins and project exclusions. Never label an estimate as guaranteed free space. |
 
-Each insight includes a reason, evidence date, affected scope and a reversible action: **Explore**, **Inspect**, **Compare** or **Review Backup…**. Drill-down must reproduce the displayed population. Keep the last complete scan visible during refresh and label it as previous; do not show it under a different root.
+Each insight includes a reason, evidence date, affected scope, a named proposed operation and a matching action button. Prefer **Back Up Project**, **Back Up Media**, **Restore to Original Location**, **Compare Revisions** or **Keep Local** over a generic **Review**. Use **Review Move to Trash** only for a separately gated destructive decision. Drill-down must reproduce the displayed population. Keep the last complete scan visible during refresh and label it as previous; do not show it under a different root.
 
 ## UI-4 — Smart Storage
 
@@ -86,13 +86,14 @@ Show the current account, available quota if known, last complete refresh and a 
 
 **Upload review:** identify destination account, selected roots, ignored or nested selections, file count, bytes, quota uncertainty and progress during inspection. Allow cancellation. Only explicit confirmation queues work. Automatic backup needs separate consent, folder, interval and a statement that Offload must be running.
 
-**Local save review:** anchor the sheet to the selected version, not the latest after refresh. Show destination path, filename, required and free space per affected volume, conflict result and what will be remembered. Preserve the [Drive action contract](../GoogleDriveSync.md).
+**Local restore:** when Offload has a trusted local origin record, **Restore to Original Location** targets that path directly and shows transfer progress. Never overwrite a different existing item; report the conflict and offer **Save to Another Folder…**. Imported backups with no trusted local origin use explicit destination selection. Preserve the [Drive action contract](../GoogleDriveSync.md).
 
 | Condition | Primary action and outcome |
 | --- | --- |
 | Verified identical | **Use This Copy** rechecks the original target without downloading. |
-| New destination | **Save Locally** downloads, verifies and installs exclusively. **Save As…** exports without changing the remembered location. |
-| Existing or inconclusive | **Keep Both** previews the alternate path. Allow another destination or Cancel. Never replace or merge. |
+| Recorded original path is empty and writable | **Restore to Original Location** downloads, verifies and installs exclusively at that path. |
+| New destination selected | **Save to Another Folder** downloads, verifies and installs exclusively. **Save As…** exports without changing the remembered location. |
+| Existing or inconclusive | Preserve the existing item and report a conflict. **Save to Another Folder…** can create a separate copy; never replace or merge. |
 | Missing grant, shortage or changed target | Explain the affected location, request renewed access, Check Again or Choose Folder. Do not silently use another volume. |
 | Installation finished, location write failed | Show the installed path and **Repair Location**. Never present this as a failed download. |
 
@@ -101,6 +102,7 @@ Show the current account, available quota if known, last complete refresh and a 
 Group **Active**, **Queued**, **Needs Attention** and **History**. Keep schedules and Review Exclusions reachable without mixing future checks with queued jobs. Show direction, name, phase, byte progress, verified items and a specific action. Treat pin state, local availability, remote verification and transfer state as separate facts.
 
 - Measure speed from acknowledged bytes over elapsed active time. Reset samples after a pause, restart or offset change. Omit ETA when totals are unknown, samples unstable or during verification. Finishing byte transfer is not completion.
+- Keep multiple project and media backups in one durable queue. Show a per-item and batch rate/progress summary; allow independently cancelling or retrying a project. Queue approval and source identity remain item-specific.
 - Active uploads can pause or cancel. Interrupted uploads need Resume; interrupted downloads need fresh destination review. Do not advertise download byte resume. Expose Retry and explain what will be checked again.
 - If a journal write fails, show the stopped queue and Retry Saving History. If history is unreadable, keep Retry Reading, confirmed preservation/reset and untracked Save Locally available. Cancellation remains reachable. Compaction affects history only.
 - Keep routine progress compact outside Transfers. Show persistent failures beside recovery actions. Dismissing a notification, hiding the sidebar or closing an inspector never cancels a job.
@@ -111,7 +113,11 @@ Group **Active**, **Queued**, **Needs Attention** and **History**. Keep schedule
 | --- | --- | --- |
 | UI-7 | **Music Projects:** project name, recognizable DAW where supported, folder size, file count, latest known change and backup state. Expand to members. | Show the exact proposed root before backup. Label directory-based association, unverified external samples, plug-ins and licenses. A verified folder does not establish that a session will reopen. |
 | UI-8 | **Media Library:** responsive grid and table, thumbnail-size control, kind/date/folder filters, optional duration and resolution. | Use Quick Look thumbnails and native media metadata only for accessible local content. Load on demand, cancel offscreen work and bound caches. Use a file icon on failure. Preserve selection when switching views. |
-| UI-9 | **Duplicates:** group hash-confirmed matches, select two to compare previews, paths, sizes, dates, project context and evidence. **Installers:** show type, location and replacement uncertainty. | Equal size alone is not a match. Distinguish known hard links and unknown shared allocation. Do not choose a disposable copy, imply publisher verification or provide a delete action. |
+| UI-9 | **Duplicates:** group hash-confirmed matches, select two to compare previews, paths, sizes, dates, project context and evidence. **Installers:** show type, location and replacement uncertainty. | Equal size alone is not a match. Distinguish known hard links and unknown shared allocation. Installer removal is an exact selection, evidence review and explicit macOS Trash action behind the cleanup gate; never permanently delete. |
+
+**Music Projects batch and automation:** support multi-selection and persistent per-project queueing. Offer opt-in automatic backup for explicitly selected project roots. After verification, keep the project listed with its local/cloud state and an optional separate local Trash review. Restore to the trusted original path when possible. See [creator workflow requirements](CREATOR_WORKFLOWS_AND_ACTIONS.md).
+
+**Media Library:** offer **Back Up Selected** and **Back Up All Eligible Media**, then a separate review of verified local copies. Do not clear local files as an upload side effect. Report partial failures and only offer Trash for successfully verified items after the cleanup gate.
 
 ## UI-10 to UI-12 — Mac integration and identity
 

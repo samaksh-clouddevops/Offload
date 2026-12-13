@@ -80,6 +80,10 @@ Recommendation states are `proposed`, `reviewed`, `approved`, `applying` and `co
 
 Each plan offers **Review**, **Apply selected** and **Cancel**. After a Drive organization plan applies, offer **Undo** where the recorded parents can still be restored. Use the existing transfer queue for archive progress. Local Trash needs a separate confirmation from Drive organization. Report partial completion accurately.
 
+## Action-first recommendations and creator operations
+
+For the requested direct actions, batch selection, Music Project automation, Media Library backup, installer review, and transfer rates, use [CREATOR_WORKFLOWS_AND_ACTIONS.md](CREATOR_WORKFLOWS_AND_ACTIONS.md). A recommendation must name its proposed operation and show the matching button; reserve generic **Review** for cases where evidence, destination or a destructive decision truly needs review. Restore to a trusted recorded original path when it is available, with a conflict check before writing.
+
 ## Implementation phases and acceptance criteria
 
 ### A. Recommendation inbox

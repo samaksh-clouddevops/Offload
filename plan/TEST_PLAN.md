@@ -43,6 +43,12 @@ Inject partial upload, process interruption, token/session expiry, quota failure
 
 Existing coverage includes successful simulated round trip, traversal rejection, source mutation, failed upload, checksum mismatch, restore conflict, resumable byte offset, token refresh, recovery catalog behavior, restore planning, storage analysis, and transfer queue behavior. Expand coverage as phases land.
 
+## Creator workflows and recommendation actions
+
+Use [CREATOR_WORKFLOWS_AND_ACTIONS.md](CREATOR_WORKFLOWS_AND_ACTIONS.md) as the acceptance source. Measure large-file speed and ETA against a recorded baseline; inject stalls, pauses, retries and offset changes to confirm samples reset. Queue multiple projects, restart during the first transfer and verify that each project's approval, account, progress and retry remain isolated. Select multiple projects and check exclusions, dependencies and partial failures.
+
+Test original-path restore using local origin records, never a remote path alone. Cover exact target recreation, missing/unwritable parent, identical target, modified conflict, symlink parent and account switch. Existing differing contents must remain unchanged. For media batches, inject file-level failures and prove only verified items can be considered for local removal. For automatic project backup, test opt-in, changed sources, unavailable volumes, network/power pause, restart and cancellation. For installers, test confirmation cancellation, changed identity, partial batches and Trash recovery. Recommendation fixtures must verify that reason, evidence, action label, button and dispatched operation agree; stale evidence blocks dispatch.
+
 ## Live Google Drive acceptance
 
 Keep live tests separate from mocked tests. Use a disposable test project and configured test-user account. Record build and non-sensitive outcome only. Upload, verify remote metadata or downloaded bytes, import manifests into a fresh local catalog, restore into a fresh directory and compare source and restored path inventory, sizes and hashes. Confirm source remains intact. Do not include secrets or personal file contents in the PR. Check packaged GUI Keychain state after close and reopen.

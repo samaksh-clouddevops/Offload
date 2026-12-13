@@ -10,6 +10,7 @@ Recommendations explain a scan. They are not transfer requests, approvals or est
 - Group non-project documents and archives of at least 100 MiB unchanged for over 90 days separately from media. **Medium** means worth inspecting, not a confirmed missing backup. **Low** means partial evidence, ambiguous history or project association. **High** is reserved for keeping known pins local. No upload is preselected.
 - Rank by action (review backup, archive first, needs review, keep local), then indexed logical bytes with stable path ties. Drill down to the exact indexed members, not an implicit recursive folder backup. Show scan time and skipped count. On scope or account change invalidate the view. No selection or approval is carried forward.
 - Group related session names within a project by extension and normalized version suffix. Dates indicate chronology only. A completion marker belongs to the current evidence; it does not establish dependency closure or grant permission to remove anything.
+- Every recommendation also names the proposed action and outcome, with a matching action button. Use **Back Up Project**, **Back Up Media**, **Restore to Original Location**, **Compare Revisions**, **Keep Local**, or **Review Move to Trash** as evidence allows. Do not show a generic **Review** as the only next step when the action is known. Trash actions remain separate, explicit and gated; backup recommendations never imply local removal.
 
 ## Approval and preferences
 
