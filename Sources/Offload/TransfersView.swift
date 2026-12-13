@@ -43,6 +43,7 @@ struct TransfersView: View {
             if !library.status.isEmpty { Text(library.status).foregroundStyle(.secondary) }
             historyControls
             List {
+                BatchProgressRows(jobs: library.transfers)
                 Section("Automatic backup · while Offload is running") {
                     if library.rules.isEmpty { Text("Off. Enroll a folder in Backups.") }
                     ForEach(library.rules) { rule in
@@ -50,6 +51,10 @@ struct TransfersView: View {
                             VStack(alignment: .leading) {
                                 Text(rule.grant.path).lineLimit(1).truncationMode(.middle)
                                 Text(rule.location.rawValue).font(.caption)
+                                if let conditions = rule.conditions {
+                                    Text((conditions.waitOnBattery ? "External power" : "Any power source") + " · " +
+                                         (conditions.waitOnExpensiveNetwork ? "Unmetered network" : "Any network")).font(.caption)
+                                }
                                 Text(rule.paused ? "Paused" : "Every \(rule.minutes) min · Next: \(rule.next.formatted())")
                                 Text(rule.note).font(.caption).foregroundStyle(.secondary)
                             }
@@ -73,8 +78,9 @@ struct TransfersView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(entry.target).lineLimit(1).truncationMode(.middle).help(entry.target)
                                 if entry.upload { Text(entry.location.rawValue).font(.caption).foregroundStyle(.secondary) }
-                                Text("\(entry.state.rawValue.capitalized) · \(bytes(entry.bytes)) of \(bytes(entry.total)) · \(entry.created.formatted())")
+                                Text("\(entry.phase) · \(bytes(entry.bytes)) of \(bytes(entry.total)) · \(entry.created.formatted())")
                                     .font(.caption).monospacedDigit()
+                                if let batch = entry.batchID { Text("Batch " + String(batch.uuidString.prefix(8))).font(.caption) }
                                 if !entry.detail.isEmpty { Text(entry.detail).font(.caption).foregroundStyle(.secondary) }
                                 if let approval = entry.approval {
                                     Text("Guided backup · Approved \(approval.approved.formatted()) · Scan \(approval.scan.formatted())").font(.caption)
@@ -86,7 +92,7 @@ struct TransfersView: View {
                                             .animation(reduceMotion ? nil : .linear(duration: 0.2), value: entry.bytes)
                                             .accessibilityLabel("Bytes transferred")
                                     } else {
-                                        ProgressView(entry.state.rawValue.capitalized).controlSize(.small)
+                                        ProgressView(entry.phase).controlSize(.small)
                                     }
                                 }
                                 if entry.state == .running { TransferRate(offset: entry.bytes, total: entry.total).id(entry.id) }
@@ -154,7 +160,9 @@ struct TransfersView: View {
             if entry.upload { Button("Pause", systemImage: "pause.fill") { library.control(entry, .paused) }.workspaceButton() }
             Button("Cancel") { library.control(entry, .cancelled) }.workspaceButton()
         } else if entry.state != .complete && entry.state != .cancelled {
-            if entry.approval != nil && entry.state == .waiting {
+            if entry.input?.project != nil && entry.state == .waiting {
+                Text("Rescan and review in Music Projects").font(.caption)
+            } else if entry.approval != nil && entry.state == .waiting {
                 Text("Review again in Recommendations").font(.caption)
             } else if entry.upload {
                 Button(entry.state == .paused ? "Resume" : "Retry") { library.control(entry, .queued) }
@@ -168,15 +176,39 @@ struct TransfersView: View {
     }
 }
 
-private struct TransferRate: View {
+private struct BatchProgressRows: View {
+    let jobs: [Transfer]
+
+    var body: some View {
+        let batches = Dictionary(grouping: jobs.filter { $0.batchID != nil }, by: { $0.batchID!.uuidString })
+        ForEach(batches.keys.sorted(), id: \.self) { key in
+            if let items = batches[key], items.contains(where: { $0.state != .complete && $0.state != .cancelled }) {
+                let done = items.count { $0.state == .complete }
+                let total = items.reduce(Int64(0)) { $0 + $1.total }
+                let sent = items.reduce(Int64(0)) { $0 + $1.bytes }
+                VStack(alignment: .leading) {
+                    Text("Batch \(String(key.prefix(8))) · \(done) of \(items.count) verified · \(bytes(sent)) of \(bytes(total))")
+                    if items.contains(where: { $0.state == .running }),
+                       items.allSatisfy({ $0.state == .complete || $0.state == .queued || $0.state.active }) {
+                        TransferRate(offset: sent, total: total)
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct TransferRate: View {
     let offset: Int64
     let total: Int64
-    @State private var samples = TransferSamples()
+    private let library = CloudLibrary.shared
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             HStack(spacing: 10) {
-                let rates = samples.rates
+                let samples = library.samples
+                let speed = samples.current(at: ProcessInfo.processInfo.systemUptime)
+                let rates = speed == nil ? [] : samples.rates
                 if rates.count >= 2 {
                     Chart(rates.indices, id: \.self) { index in
                         BarMark(x: .value("Sample", index + 1), y: .value("Bytes per second", rates[index]))
@@ -184,9 +216,10 @@ private struct TransferRate: View {
                     }.chartXAxis(.hidden).chartYAxis(.hidden).frame(width: 76, height: 26)
                         .accessibilityLabel("Recent transfer rates in bytes per second")
                 }
-                if let speed = samples.speed, offset < total {
+                if let speed, offset < total {
                     let seconds = ceil(Double(total - offset) / speed)
-                    Text("\(bytes(Int64(speed))) / s · about \(seconds, specifier: "%.0f") s left for bytes")
+                    let rate = speed < 10_486 ? "<0.01" : String(format: "%.2f", speed / 1_048_576)
+                    Text("\(rate) MiB/s · about \(seconds, specifier: "%.0f") s left for bytes")
                         .font(.caption).monospacedDigit()
                 } else if offset < total {
                     Text(rates.count < 3 ? "Measuring speed…" : "No steady speed yet")
@@ -194,8 +227,6 @@ private struct TransferRate: View {
                 } else {
                     Text("Waiting for confirmation…").font(.caption).foregroundStyle(.secondary)
                 }
-            }.onChange(of: context.date, initial: true) {
-                samples.record(offset, at: ProcessInfo.processInfo.systemUptime)
             }
         }
     }

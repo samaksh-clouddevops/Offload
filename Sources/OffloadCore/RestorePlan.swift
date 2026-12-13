@@ -53,7 +53,32 @@ public struct RestorePlan: Sendable {
     let identity: RestoreFolder
     let manifest: RecoveryManifest
 
-    init(_ manifest: RecoveryManifest, into destination: RestoreDestination, mode: RestoreMode, volumes: RestoreVolumes? = nil) throws {
+    /// A completed local upload supplies both the path and the original parent identity.
+    /// Never opt into Keep Both, a remembered alternate destination, or a remote path here.
+    static func original(_ manifest: RecoveryManifest, item: BackupSummary, upload: Transfer) throws -> RestorePlan {
+        guard upload.account == item.accountKey, upload.state == .complete, upload.verified != nil,
+              upload.version == item.id, manifest.id == item.id, manifest.series == upload.series, item.series == upload.series,
+              let input = upload.input, let identity = input.originalParentIdentity,
+              upload.target == input.id, input.folder == item.isFolder else {
+            throw ArchiveFailure.reason("No trusted local origin. Choose another folder.")
+        }
+        try input.validate(manifest.members)
+        let original = URL(fileURLWithPath: input.id, isDirectory: input.folder)
+        let parent = original.deletingLastPathComponent()
+        try require(original.lastPathComponent == manifest.name && item.name == manifest.name &&
+                    Scanner.pathIdentity(parent) == Scanner.pathIdentity(parent.resolvingSymlinksInPath()),
+                    "The original path changed. Choose another folder.")
+        try require(try BackupGrant.identity(parent) == identity, "The original parent was replaced. Choose another folder.")
+        let plan = try RestorePlan(manifest, into: RestoreDestination(selected: parent), mode: .saveLocally, exact: true)
+        try require(plan.target.path == input.id && (try BackupGrant.identity(parent)) == identity,
+                    "The original path changed. Choose another folder.")
+        try require(plan.result == .identical || (plan.canDownload && plan.space.allSatisfy { $0.available != nil }),
+                    "Free space is insufficient or unknown. Review another destination.")
+        return plan
+    }
+
+    init(_ manifest: RecoveryManifest, into destination: RestoreDestination, mode: RestoreMode,
+         volumes: RestoreVolumes? = nil, exact: Bool = false) throws {
         try Task.checkCancellation()
         try manifest.validate()
         let name = try mode.name(for: destination.savedName ?? manifest.name)
@@ -73,6 +98,7 @@ public struct RestorePlan: Sendable {
                 space = []
                 return
             }
+            try require(!exact, "Different contents already exist at the original path. Nothing was replaced. Save to another folder.")
             result = .keepBoth
             var number = 1
             repeat {

@@ -36,7 +36,6 @@ struct Workspace: View {
     @State private var route = WorkspaceRoute()
     @State private var back: [WorkspaceRoute] = []
     @State private var forward: [WorkspaceRoute] = []
-    @State private var compared = Set<String>()
     @State private var previewScope: URL?
     @AppStorage("restoreScope") private var restoreScope = true
     @AppStorage("projectScanInvalidation") private var invalidation = 0.0
@@ -44,9 +43,6 @@ struct Workspace: View {
     @State private var message = ""
     @State private var worker: Task<Snapshot,Error>?
     @State private var preview: URL?
-    @State private var duplicates: [[Entry]] = []
-    @State private var comparisonMessage = ""
-    @State private var hashing = false
     @State private var upload: BackupSelection?
     private let library = CloudLibrary.shared
     private func database() throws -> Index {
@@ -74,7 +70,15 @@ struct Workspace: View {
         next.query.folder = folder; next.query.direct = direct
         visit(next)
     }
-    private var busy: Bool { worker != nil || hashing }
+    private func showRecommendationFiles(_ group: StorageRecommendation?, filter: String) {
+        var next = WorkspaceRoute(page: .explorer, group: group)
+        next.query.members = group?.members
+        if let group, group.isProject { next.projectScope = group.folder }
+        if !filter.isEmpty { next.query.kinds = [filter] }
+        visit(next)
+    }
+
+    private var busy: Bool { worker != nil }
     private func refresh() {
         if page == .cloud { library.run("Refreshing catalog…") { try await library.refresh() } }
         else if let root, !busy { scan(root) }
@@ -108,17 +112,14 @@ struct Workspace: View {
             }
             if worker != nil { Label("Showing the previous completed scan", systemImage: "clock") }
             if page == .overview || page == .recommendations {
-                GuidedHome(snapshot: snapshot, root: root, page: destination, choose: choose, busy: busy) { group, filter in
-                    var next = WorkspaceRoute(page: .explorer, group: group)
-                    next.query.members = group?.members
-                    if !filter.isEmpty { next.query.kinds = [filter] }
-                    visit(next)
-                }.id(snapshot.date)
+                GuidedHome(snapshot: snapshot, root: root, page: destination, choose: choose,
+                           busy: busy, rescan: refresh, upload: $upload, explore: showRecommendationFiles)
+                    .id(snapshot.date)
             } else if page == .duplicates {
-                Button("Compare same-sized files") { compare(snapshot) }.disabled(busy)
-                if hashing { ProgressView("Comparing file contents…") }
-                if !comparisonMessage.isEmpty { Text(comparisonMessage).foregroundStyle(.secondary) }
-                duplicateBrowser
+                if worker == nil {
+                    DuplicateReviewView(snapshot: snapshot, root: root, preview: showPreview, row: row)
+                        .id(snapshot.date)
+                }
             } else {
                 Explorer(snapshot: snapshot, root: root, route: $route, upload: $upload,
                          message: $message, preview: showPreview, visit: visit, refresh: refresh,
@@ -153,7 +154,7 @@ struct Workspace: View {
         }
         .onChange(of: preview) { if preview == nil { releasePreview() } }
         .onChange(of: invalidation) {
-            worker?.cancel(); invalidateHistory(); snapshot = nil; duplicates = []; comparisonMessage = ""
+            worker?.cancel(); invalidateHistory(); snapshot = nil
             message = "Rescan to update local storage totals."
         }
         .onChange(of: route.selected) { preview = nil }
@@ -208,7 +209,7 @@ struct Workspace: View {
                     Button("Cancel scan", systemImage: "stop.circle") { worker.cancel() }.disabled(worker.isCancelled)
                 }
               } else if let root, page != .cloud && page != .transfers {
-                Button("Rescan",systemImage:"arrow.clockwise") { scan(root) }.disabled(hashing)
+                Button("Rescan",systemImage:"arrow.clockwise") { scan(root) }
               }
             }
     }
@@ -242,7 +243,7 @@ struct Workspace: View {
 
     private func invalidateHistory() {
         upload = nil
-        back = []; forward = []; preview = nil; route.selected = []; route.anchor = nil; compared = []
+        back = []; forward = []; preview = nil; route.selected = []; route.anchor = nil
         if route.group != nil { route = WorkspaceRoute(page: .recommendations) }
         if route.projectScope != nil { route = WorkspaceRoute(page: .projects) }
     }
@@ -270,64 +271,6 @@ struct Workspace: View {
                     .monospacedDigit()
             }.workspaceButton().help("Show active transfer")
         }
-    }
-
-    private func compare(_ scan: Snapshot) {
-        hashing = true; compared = []; duplicates = []; comparisonMessage = ""
-        let folder = root
-        Task {
-            defer { hashing = false }
-            do {
-                let matches = try await Task.detached(priority: .utility) {
-                    let access = folder?.startAccessingSecurityScopedResource() == true
-                    defer { if access { folder?.stopAccessingSecurityScopedResource() } }
-                    return try DuplicateDetector.groups(scan.entries, includeLinks: true)
-                }.value
-                guard root == folder, snapshot?.date == scan.date else { return }
-                duplicates = matches
-                comparisonMessage = "\(matches.count) byte-identical groups. Shared APFS extents may reduce reclaimable space."
-            } catch { comparisonMessage = error.localizedDescription }
-        }
-    }
-
-    @ViewBuilder private var duplicateBrowser: some View {
-        Text("Choose two members of one group to compare. Repeated disk identities are counted once; APFS sharing is unknown.").font(.callout)
-        List {
-            ForEach(duplicates.indices, id: \.self) { i in
-                let members = duplicates[i]
-                Section("Identical content · " + bytes(members.first?.size ?? 0)) {
-                    ForEach(members) { file in
-                        HStack {
-                            Button(compared.contains(file.id) ? "Remove from comparison" : "Compare") {
-                                if compared.contains(file.id) { compared.remove(file.id) }
-                                else {
-                                    if compared.count == 2 || !compared.isSubset(of: members.map(\.id)) { compared = [] }
-                                    compared.insert(file.id)
-                                }
-                            }
-                            row(file)
-                            if members.first(where: { $0.identity == file.identity })?.id != file.id {
-                                Label("Hard link", systemImage: "link").font(.caption)
-                            }
-                        }
-                    }
-                    if compared.count == 2, compared.isSubset(of: members.map(\.id)) {
-                        HStack(alignment: .top) {
-                            ForEach(members.filter { compared.contains($0.id) }) { file in
-                                VStack(alignment: .leading) {
-                                    FileThumbnail(entry: file, root: root, side: 100)
-                                    Text(file.id).textSelection(.enabled)
-                                    Text(file.project ?? "No indexed project")
-                                    Text(file.modified?.formatted() ?? "Unknown modification date")
-                                    TimelineView(.periodic(from: .now, by: 15)) { Text(library.label(file, at: $0.date)) }
-                                    Button("Quick Look") { showPreview(file) }
-                                }.frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                    }
-                }
-            }
-        }.buttonStyle(.borderless)
     }
 
     func row(_ e: Entry) -> some View {
@@ -387,8 +330,8 @@ struct Workspace: View {
         let db: Index
         do { db = try database() }
         catch { message = error.localizedDescription; return }
-        upload = nil; comparisonMessage = ""
-        route.selected = []; duplicates = []; compared = []; message = "Scanning…"
+        upload = nil
+        route.selected = []; message = "Scanning…"
         let task = Task.detached(priority:.utility) {
             let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
             let result = try Scanner.scan(url) { count in

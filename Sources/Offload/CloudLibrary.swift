@@ -33,6 +33,11 @@ import CryptoKit
     private var lastWrite = Date.distantPast
     private var lastPinCheck = Date.distantPast
     private var active: UUID?
+    private let signals = ProjectConditionsMonitor()
+    private(set) var samples = TransferSamples()
+    var canReviewBackup: Bool {
+        signedIn && catalog != nil && !accountUnavailable && historyWarning == nil && (job == nil || active != nil)
+    }
     private var stopping: TransferState?
     var transfers: [Transfer] { book?.jobs ?? [] }
     var rules: [BackupSchedule] { book?.schedules ?? [] }
@@ -178,16 +183,25 @@ import CryptoKit
     }
 
     func enqueue(_ batch: BackupBatch, minutes: Int?, approvals: [String: GuidedApproval]? = nil,
-                 locations: [String: BackupLocation]) throws {
-        guard batch.account == catalog?.accountKey else { throw ArchiveFailureUI.noAccount }
+                 locations: [String: BackupLocation], conditions: ProjectConditions? = nil,
+                 projectScan: ScanStamp? = nil) throws {
+        guard canReviewBackup, batch.account == catalog?.accountKey else { throw ArchiveFailureUI.noAccount }
         guard batch.items.allSatisfy({ locations[$0.id] != nil }) else { throw GuidedSelection.Changed() }
+        var projectApprovals: [GuidedApproval]?
         if let approvals {
-            guard minutes == nil, batch.skipped.isEmpty, approvals.count == batch.items.count,
-                  let plan = approvals.values.first?.plan,
-                  batch.items.allSatisfy({ !$0.folder && approvals[$0.id]?.plan == plan && approvals[$0.id]?.source == $0.id
-                      && approvals[$0.id]?.location == locations[$0.id] })
+            guard minutes == nil, batch.skipped.isEmpty, let plan = approvals.values.first?.plan,
+                  approvals.allSatisfy({ $0.value.plan == plan && $0.key == $0.value.source })
             else { throw GuidedSelection.Changed() }
+            if batch.items.count == 1, let item = batch.items.first, item.project != nil {
+                guard !stale, approvals.values.allSatisfy({ $0.source.hasPrefix(item.id + "/") && $0.location == locations[item.id] })
+                else { throw GuidedSelection.Changed() }
+                projectApprovals = approvals.values.sorted { $0.source < $1.source }
+            } else {
+                guard approvals.count == batch.items.count, batch.items.allSatisfy({ !$0.folder && approvals[$0.id]?.location == locations[$0.id] })
+                else { throw GuidedSelection.Changed() }
+            }
         }
+        let batchID = batch.items.count > 1 ? UUID() : nil
         try change { book in
             for item in batch.items {
                 guard let location = locations[item.id] else { throw GuidedSelection.Changed() }
@@ -195,10 +209,12 @@ import CryptoKit
                     guard !book.schedules.contains(where: { $0.grant.identity == item.grant.identity }) else {
                         throw ArchiveFailureUI.enrolled
                     }
-                    book.schedules.append(try BackupSchedule(item, minutes: minutes, location: location))
+                    book.schedules.append(try BackupSchedule(item, minutes: minutes, location: location,
+                                                             conditions: conditions, projectScan: projectScan))
                 } else {
                     let previous = book.jobs.count
-                    book.enqueue(item, approval: approvals?[item.id], location: location)
+                    book.enqueue(item, approval: approvals?[item.id], location: location, batchID: batchID,
+                                 projectApprovals: projectApprovals)
                     if book.jobs.count == previous { throw ArchiveFailureUI.duplicateUpload }
                 }
             }
@@ -255,28 +271,42 @@ import CryptoKit
         } catch { status = error.localizedDescription }
     }
 
+    private func waiting(_ rule: BackupSchedule) -> String? {
+        guard let conditions = rule.conditions else { return nil }
+        guard signedIn, !stale, !accountUnavailable else { return "Refresh Drive to resume project protection" }
+        return signals.reason(conditions)
+    }
+
+    private func dispatchable(_ entry: Transfer) -> Bool {
+        guard entry.state == .queued else { return false }
+        guard let id = entry.schedule else { return true }
+        guard let rule = rules.first(where: { $0.id == id }), !rule.paused else { return false }
+        return waiting(rule) == nil
+    }
+
     private func pump() {
-        guard job == nil, historyWarning == nil, let entry = transfers.first(where: { $0.state == .queued }) else { return }
+        guard job == nil, historyWarning == nil, let entry = transfers.first(where: { dispatchable($0) }) else { return }
         do {
             try change { book in
                 guard let i = book.jobs.firstIndex(where: { $0.id == entry.id }) else { return }
                 book.jobs[i].state = .running; book.jobs[i].detail = "Checking…"
             }
         } catch { status = error.localizedDescription; return }
-        active = entry.id; stopping = nil
+        active = entry.id; stopping = nil; samples = TransferSamples()
         run(entry.upload ? "Checking backup…" : "Preparing local copy…") {
             defer { self.active = nil; self.progress = nil; self.plans[entry.id] = nil }
             let version: UUID
             do { version = try await self.perform(entry) }
             catch {
-                let needsReview = !entry.upload || error is GuidedSelection.Changed
+                let needsReview = !entry.upload || error is GuidedSelection.Changed || error is ProjectArchiveReview.Changed
                 let state: TransferState = Task.isCancelled ? (self.stopping ?? .cancelled) : (needsReview ? .waiting : .failed)
                 if !entry.upload, let plan = self.plans[entry.id], let item = self.item(entry.version) {
                     self.retry = SaveReviewRequest(item, retrying: plan)
                 }
                 let reason = error is URLError ? "Drive unavailable. Check the connection and retry." : error.localizedDescription
-                let detail = state == .failed || state == .waiting ? reason : state.rawValue
+                let detail = state == .queued ? self.status : (state == .failed || state == .waiting ? reason : state.rawValue)
                 self.finish(entry, state: state, detail: detail, version: nil)
+                if state == .queued { return }
                 throw error
             }
             if !entry.upload, let remote = self.checks[version]?.remoteVerified,
@@ -290,6 +320,11 @@ import CryptoKit
                 self.checks[version] = await Task.detached(priority: .utility) {
                     source.completedCheck(version: version, verified: verified)
                 }.value
+            } else if let input = entry.input, input.mediaFolders != nil {
+                let verified = Date()
+                self.checks[version] = await Task.detached(priority: .utility) {
+                    try? input.completedMediaCheck(version: version, verified: verified)
+                }.value
             }
             if entry.upload { self.status = "Backup verified. See Transfers for individual results." }
             self.finish(entry, state: .complete, detail: version != entry.id && entry.upload ? "Unchanged · verified" : "Verified", version: version)
@@ -298,13 +333,23 @@ import CryptoKit
 
     private func perform(_ entry: Transfer) async throws -> UUID {
         if let input = entry.input {
+            if let approvals = entry.projectApprovals {
+                let digest = pinDigest, now = Date()
+                guard !stale, catalog?.accountKey == entry.account, input.project != nil, entry.schedule == nil,
+                      !approvals.isEmpty, approvals.allSatisfy({ proof in
+                          proof.source.hasPrefix(input.id + "/") && proof.location == entry.location &&
+                          proof.isCurrent(path: proof.source, pinDigest: digest, checks: checks, at: now)
+                      }) else { throw GuidedSelection.Changed() }
+            }
             if let approval = entry.approval {
-                guard catalog?.accountKey == entry.account, entry.schedule == nil, !input.folder,
+                guard !stale, catalog?.accountKey == entry.account, entry.schedule == nil, !input.folder,
                       approval.isCurrent(path: input.id, pinDigest: pinDigest, checks: checks, at: Date())
                 else { throw GuidedSelection.Changed() }
             }
-            let previous = book?.latest(input.grant, in: entry.location)?.version
-            return try await cloud.archive(entry, previous: previous) { update in
+            let last = book?.latest(input.grant, in: entry.location)
+            let previous = last?.input?.mediaFolders == input.mediaFolders ? last?.version : nil
+            let rule = entry.schedule.flatMap { id in rules.first { $0.id == id } }
+            return try await cloud.archive(entry, previous: previous, scheduledBy: rule) { update in
                 Task { @MainActor in self.record(entry.id, update) }
             }
         }
@@ -321,6 +366,10 @@ import CryptoKit
 
     private func record(_ id: UUID, _ update: TransferUpdate) {
         guard active == id, let i = transfers.firstIndex(where: { $0.id == id }) else { return }
+        if update.state == .running {
+            samples.acknowledge(update.bytes, at: ProcessInfo.processInfo.systemUptime,
+                                reset: update.resetRate || transfers[i].state != .running)
+        } else if transfers[i].state == .running { samples = TransferSamples() }
         book?.jobs[i].apply(update)
         guard Date().timeIntervalSince(lastWrite) >= 1, let book else { return }
         do { try catalog?.persist(book); lastWrite = Date() }
@@ -432,8 +481,28 @@ import CryptoKit
     }
 
     func tick() {
+        // Poll active automatic work too. A user pause or cancellation takes priority.
+        if let active, stopping == nil, job?.isCancelled == false,
+           let id = transfers.first(where: { $0.id == active && $0.state.active })?.schedule,
+           let rule = rules.first(where: { $0.id == id && !$0.paused }), let reason = waiting(rule) {
+            status = reason
+            stopping = .queued
+            job?.cancel()
+            return
+        }
         guard job == nil, historyWarning == nil, let book else { return }
-        if transfers.contains(where: { $0.state == .queued }) { pump(); return }
+        if transfers.contains(where: { dispatchable($0) }) { pump(); return }
+        for rule in rules where !rule.paused && (rule.next <= Date() || transfers.contains { $0.schedule == rule.id && $0.state == .queued }) {
+            guard let reason = waiting(rule) else { continue }
+            if rule.note == reason && rule.next > Date() { continue }
+            do {
+                try change { next in
+                    guard let i = next.schedules.firstIndex(where: { $0.id == rule.id }) else { return }
+                    next.schedules[i].note = reason
+                    next.schedules[i].next = Date().addingTimeInterval(30)
+                }
+            } catch { status = error.localizedDescription; return }
+        }
         if let rule = rules.first(where: { $0.due(at: Date(), jobs: transfers) }) {
             run("Checking scheduled folder…") {
                 do {
@@ -443,8 +512,15 @@ import CryptoKit
                     self.inspectionID = nil
                     self.status = input == nil ? "Scheduled folder unchanged." : "Changes queued."
                     try Task.checkCancellation()
+                    let blocked = self.waiting(rule)
                     try self.change { next in
                         guard let i = next.schedules.firstIndex(where: { $0.id == rule.id && !$0.paused }) else { return }
+                        if let blocked {
+                            next.schedules[i].note = blocked
+                            next.schedules[i].next = Date().addingTimeInterval(30)
+                            self.status = blocked
+                            return
+                        }
                         next.schedules[i].checked(at: Date(), note: input == nil ? "No changes" : "Changes queued")
                         if let input { next.enqueue(input, schedule: rule.id, location: rule.location) }
                     }
@@ -474,7 +550,9 @@ import CryptoKit
                     }
                 }
             }
-            if let active, transfers.contains(where: { $0.id == active && $0.schedule == rule.id }) { job?.cancel() }
+            if let active, transfers.contains(where: { $0.id == active && $0.schedule == rule.id }) {
+                stopping = .cancelled; job?.cancel()
+            }
             tick()
         } catch { status = error.localizedDescription }
     }

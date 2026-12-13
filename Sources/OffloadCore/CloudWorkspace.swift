@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public actor CloudWorkspace {
     public static let shared = CloudWorkspace()
@@ -132,12 +133,24 @@ public actor CloudWorkspace {
         try await plan.apply(using: &store, undo: undo) { try journal.write($0) }
     }
     public func review(_ urls: [URL], under scope: URL? = nil, project: ProjectArchiveReview? = nil,
+                       projects: [ProjectArchiveReview] = [], media: MediaReview? = nil,
                        inspection: @escaping @Sendable (InspectionProgress) -> Void = { _ in }) async throws -> BackupBatch {
-        try begin(); defer { busy = false }
-        let catalog = try await verifiedCatalog()
-        let access = scope?.startAccessingSecurityScopedResource() == true
-        defer { if access { scope?.stopAccessingSecurityScopedResource() } }
-        return try ArchiveEngine(service: drive, inspection: inspection).review(urls, account: catalog.account, protected: catalog.support, project: project)
+        // Never hold the Drive operation lock or its actor while hashing the next selection.
+        guard var account = try GoogleLogin.cachedAccount() else { throw ArchiveFailure.reason("Connect Drive first.") }
+        if busy { account.available = nil }
+        else {
+            try begin(); defer { busy = false }
+            account = try await verifiedCatalog().account
+        }
+        let protected = try catalog(for: account).support
+        let engine = ArchiveEngine(service: drive, inspection: inspection)
+        let owner = account
+        let work = Task.detached(priority: .utility) {
+            let access = scope?.startAccessingSecurityScopedResource() == true
+            defer { if access { scope?.stopAccessingSecurityScopedResource() } }
+            return try engine.review(urls, account: owner, protected: protected, project: project, projects: projects, media: media)
+        }
+        return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
     }
 
     public func scheduledInput(_ rule: BackupSchedule, account: String, previous: BackupInput?,
@@ -149,7 +162,8 @@ public actor CloudWorkspace {
         return try await ArchiveEngine(service: drive, inspection: inspection).scheduledInput(rule, protected: catalog.support, previous: previous)
     }
 
-    public func archive(_ job: Transfer, previous: UUID?, progress: @escaping @Sendable (TransferUpdate) -> Void) async throws -> UUID {
+    public func archive(_ job: Transfer, previous: UUID?, scheduledBy rule: BackupSchedule? = nil,
+                        progress: @escaping @Sendable (TransferUpdate) -> Void) async throws -> UUID {
         try begin(); defer { busy = false }
         let catalog = try await verifiedCatalog()
         guard let input = job.input, catalog.account.key == job.account else {
@@ -158,14 +172,30 @@ public actor CloudWorkspace {
         let url = try input.grant.resolve()
         let access = try input.grant.start(url)
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        if job.schedule != nil { BackupPolicy.reconcileOutputs() }
+        if let schedule = job.schedule {
+            guard let rule, rule.id == schedule, !rule.paused, rule.location == job.location,
+                  rule.grant.identity == input.grant.identity, rule.projectPaths == input.project?.required else {
+                throw ArchiveFailure.reason("The automatic backup rule changed. Review it in Transfers.")
+            }
+            try rule.validateScope(for: url)
+            BackupPolicy.reconcileOutputs()
+        }
         try BackupPolicy.check(url, protected: catalog.support, automatic: job.schedule != nil)
         let engine = ArchiveEngine(service: drive) { report in
             progress(TransferUpdate(.verifying, job.bytes, "Inspecting \(report.name) · \(report.files) files · \(Int(report.seconds))s"))
         }
-        let inventory = try engine.inventory(url)
-        try input.validate(inventory)
-        try input.project?.recheck(url)
+        let inventory: [Member]
+        if let project = input.project {
+            do {
+                try project.recheck(url)
+                try input.validate(project.members)
+            } catch is CancellationError { throw CancellationError() }
+            catch { throw ProjectArchiveReview.Changed() }
+            inventory = project.members
+        } else {
+            inventory = try engine.inventory(url)
+            try input.validate(inventory)
+        }
         // A crash can occur after publishing a manifest but before finishing the queue entry.
         let snapshot = try catalog.snapshot()
         for id in [job.id, previous].compactMap({ $0 }) {
@@ -188,6 +218,12 @@ public actor CloudWorkspace {
         for name in job.location.components {
             try Task.checkCancellation()
             destination = try await drive.folder(tag: "location-" + name, name: name, parent: destination)
+        }
+        for name in input.mediaFolders ?? [] {
+            try Task.checkCancellation()
+            try require(!name.isEmpty && name != "." && name != ".." && !name.contains("/"), "Invalid media folder.")
+            let key = SHA256.hash(data: Data(name.utf8)).map { String(format: "%02x", $0) }.joined()
+            destination = try await drive.folder(tag: "media-" + key, name: name, parent: destination)
         }
         let parent = try await drive.folder(tag:job.id.uuidString,name:url.lastPathComponent,parent:destination)
         let result = try await engine.archive(url, operation: job.id, parent: parent, manifestParent: manifests,
@@ -244,6 +280,19 @@ public actor CloudWorkspace {
     public func plan(_ item: BackupSummary, into destination: RestoreDestination, mode: RestoreMode) throws -> RestorePlan {
         let manifest = try localCatalog(for: item).manifest(for: item)
         return try RestorePlan(manifest, into: destination, mode: mode)
+    }
+    public func originalPlan(_ item: BackupSummary) throws -> RestorePlan {
+        let catalog = try localCatalog(for: item)
+        let history = try catalog.snapshot().removalHistory()
+        guard let upload = history.jobs.last(where: { $0.upload && $0.version == item.id && $0.state == .complete }) else {
+            throw ArchiveFailure.reason("Select a folder for an imported backup.")
+        }
+        let manifest = try catalog.manifest(for: item)
+        if let record = try catalog.project(item.id) {
+            try require(record.state != .moving && record.state != .attention, "Reconcile the project first.")
+            try record.validate(manifest, account: item.accountKey)
+        }
+        return try RestorePlan.original(manifest, item: item, upload: upload)
     }
     public func restore(_ item: BackupSummary, into folder: URL) async throws {
         let plan = try self.plan(item, into: RestoreDestination(selected: folder), mode: .saveLocally)

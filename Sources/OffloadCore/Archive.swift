@@ -26,6 +26,9 @@ func checksum(_ url: URL, onChunk: (Int) -> Void = { _ in }) throws -> String {
 }
 
 protocol ArchiveService: Sendable {
+    func upload(_ url: URL, name: String, key: String, parent: String,
+                resuming: @escaping @Sendable (Int64) -> Void,
+                acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String
     func upload(_ url: URL, name: String, key: String, parent: String) async throws -> String
     func upload(_ url: URL, name: String, key: String, parent: String,
                 acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String
@@ -33,6 +36,11 @@ protocol ArchiveService: Sendable {
     func download(_ id: String, to: URL, progress: @escaping @Sendable (Int64) -> Void) async throws
 }
 extension ArchiveService {
+    func upload(_ url: URL, name: String, key: String, parent: String,
+                resuming: @escaping @Sendable (Int64) -> Void,
+                acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String {
+        try await upload(url, name: name, key: key, parent: parent, acknowledged: acknowledged)
+    }
     func upload(_ url: URL, name: String, key: String, parent: String,
                 acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String {
         try await upload(url, name: name, key: key, parent: parent)
@@ -210,7 +218,9 @@ struct ArchiveEngine {
             let url = m.path.reduce(root) { $0.appendingPathComponent($1) }
             let offset = completed
             progress(TransferUpdate(.running, completed, url.lastPathComponent))
-            let id = try await service.upload(url,name:url.lastPathComponent,key:"\(operation)-\(i)-\(digest)",parent:parent) { bytes in
+            let id = try await service.upload(url,name:url.lastPathComponent,key:"\(operation)-\(i)-\(digest)",parent:parent, resuming: { bytes in
+                progress(TransferUpdate(.running, offset + min(m.size, max(0, bytes)), url.lastPathComponent, resetRate: true))
+            }) { bytes in
                 progress(TransferUpdate(.running, offset + min(m.size, max(0, bytes)), url.lastPathComponent))
             }
             completed += m.size

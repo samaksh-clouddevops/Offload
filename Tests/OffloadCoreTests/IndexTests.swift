@@ -60,3 +60,27 @@ import Foundation
     let expanded = try DuplicateDetector.groups(Scanner.scan(root).entries, includeLinks: true)
     #expect(expanded.first?.map(\.url.lastPathComponent) == ["linked", "one", "two"])
 }
+
+@Test func duplicateReviewRequiresCurrentRootAndRehashesOnRescan() async throws {
+    let fm = FileManager.default
+    let base = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+    let root = base.appendingPathComponent("Music", isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: base) }
+    let db = Index(path: base.appendingPathComponent("index.sqlite").path)
+    for name in ["a", "b", "c"] { try Data([1, 2]).write(to: root.appendingPathComponent(name)) }
+    let first = try await db.save(Scanner.scan(root), root: root)
+    let key = try #require(try DuplicateDetector.review(first, under: root).groups.first?.reviewKey)
+    let next = try await db.save(Scanner.scan(root), root: root)
+    #expect(throws: Index.OutdatedScan.self) { try DuplicateDetector.review(first, under: root) }
+    #expect(try DuplicateDetector.review(next, under: root).groups.first?.reviewKey == key)
+    try Data([3, 4]).write(to: root.appendingPathComponent("c"), options: .atomic)
+    let partial = try DuplicateDetector.review(next, under: root)
+    #expect(partial.unverified.map(\.url.lastPathComponent) == ["c"])
+    #expect(partial.groups.count == 1 && partial.groups.first?.reviewKey == nil)
+    let changed = try await db.save(Scanner.scan(root), root: root)
+    let changedKey = try #require(try DuplicateDetector.review(changed, under: root).groups.first?.reviewKey)
+    #expect(changedKey != key)
+    try fm.moveItem(at: root, to: base.appendingPathComponent("Disconnected"))
+    #expect(throws: Index.OutdatedScan.self) { try DuplicateDetector.review(changed, under: root) }
+}

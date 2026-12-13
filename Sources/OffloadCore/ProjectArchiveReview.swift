@@ -69,6 +69,9 @@ public struct ProjectSource: Codable, Sendable, Equatable {
 }
 
 public struct ProjectArchiveReview: Sendable {
+    public struct Changed: LocalizedError {
+        public var errorDescription: String? { "Project contents or identities changed. Rescan and review this project again." }
+    }
     public let folder: URL
     public let account: String
     public let scan: ScanStamp
@@ -91,8 +94,26 @@ public struct ProjectArchiveReview: Sendable {
 
     public func approve(_ batch: BackupBatch) throws {
         try Task.checkCancellation()
-        guard batch.account == account, batch.items.count == 1, batch.skipped.isEmpty,
-              let item = batch.items.first, item.folder, item.id == folder.path, let source = item.project,
+        guard batch.items.count == 1, batch.skipped.isEmpty, let item = batch.items.first else {
+            throw ArchiveFailure.reason("Review one complete project.")
+        }
+        try approve(item, for: batch.account)
+    }
+
+    public static func approve(_ batch: BackupBatch, projects: [Self]) throws {
+        let requests = Dictionary(grouping: projects, by: { $0.folder.path })
+        try require(!batch.items.isEmpty && requests.count == projects.count &&
+                    Set(batch.items.map(\.id)).count == batch.items.count &&
+                    batch.items.count + batch.skipped.count == projects.count, "The project selection changed.")
+        for item in batch.items {
+            guard let request = requests[item.id]?.first else { throw ArchiveFailure.reason("Unreviewed project.") }
+            try request.approve(item, for: batch.account)
+        }
+    }
+
+    private func approve(_ item: BackupInput, for owner: String) throws {
+        try Task.checkCancellation()
+        guard owner == account, item.folder, item.id == folder.path, let source = item.project,
               source.root == Scanner.pathIdentity(folder), source.required == required, source.identity == item.grant.identity else {
             throw ArchiveFailure.reason("Review the complete project again. Nothing has been queued.")
         }

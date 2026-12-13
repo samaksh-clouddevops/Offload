@@ -36,15 +36,30 @@ public struct ScanStamp: Codable, Sendable {
     public let policy: Int
     public let coverage: ScanCoverage
 
-    struct Publication: Sendable { var started: UUID?; var committed: UUID? }
+    struct Publication: Sendable { var started: UUID?; var committed: ScanStamp? }
     static let publications = Mutex([String: Publication]())
 
     public var current: Bool {
-        policy == 1 && identity != nil && Self.publications.withLock { $0[scope]?.committed == generation }
+        policy == 1 && identity != nil && Self.publications.withLock { $0[scope]?.committed?.generation == generation }
     }
 
     public func validate(_ root: URL) throws {
         guard current, root.path == scope, Scanner.location(root) == identity else { throw Index.OutdatedScan() }
+    }
+
+    // A fresh project inventory is built for each scheduled run, even after a relaunch
+    // with no in-memory scan. A newer scan may narrow, but never expand, enrollment.
+    func validateEnrollment(for project: URL) throws {
+        let latest = Self.publications.withLock { $0[scope]?.committed } ?? self
+        let root = URL(fileURLWithPath: scope, isDirectory: true)
+        guard policy == 1, latest.policy == policy, coverage.status == .withinPolicy,
+              latest.coverage.status == .withinPolicy, let identity, latest.identity == identity,
+              Scanner.location(root) == identity,
+              Scanner.pathIdentity(root) == Scanner.pathIdentity(root.resolvingSymlinksInPath()),
+              URL(fileURLWithPath: Scanner.pathIdentity(project)).pathComponents.starts(with:
+                URL(fileURLWithPath: Scanner.pathIdentity(root)).pathComponents) else {
+            throw ArchiveFailure.reason("The scanned folder changed or has access gaps. Reconnect it and rescan before automatic backup.")
+        }
     }
 }
 
@@ -218,7 +233,7 @@ public actor Index {
             try Task.checkCancellation()
             if let scan = updated.scan, registry[root.path]?.started != scan.generation { throw OutdatedScan() }
             guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
-            registry[root.path, default: .init()].committed = updated.scan?.generation
+            registry[root.path, default: .init()].committed = updated.scan
         }
         committed = true
         return updated
@@ -234,7 +249,7 @@ public actor Index {
         }
         if let scan = saved?.scan, scan.scope == root.path, scan.identity == saved?.history?.location {
             ScanStamp.publications.withLock { registry in
-                if registry[root.path]?.committed == nil { registry[root.path, default: .init()].committed = scan.generation }
+                if registry[root.path]?.committed == nil { registry[root.path, default: .init()].committed = scan }
             }
         }
         return saved
@@ -280,18 +295,21 @@ public enum DuplicateDetector {
     }
 
     public static func groups(_ files: [Entry], includeLinks: Bool = false) throws -> [[Entry]] {
-        var matches = [[Entry]]()
-        for bucket in Dictionary(grouping:files,by: \.size).values where bucket.count > 1 {
-            var hashes = [SHA256.Digest:[Entry]]()
-            var seen = Set<String>()
-            for file in bucket where includeLinks || seen.insert(file.identity).inserted {
-                try Task.checkCancellation()
-                guard let digest = try digest(file) else { continue }
-                hashes[digest,default:[]].append(file)
-            }
-            matches += hashes.values.filter { Set($0.map(\.identity)).count > 1 }.map { $0.sorted { $0.id < $1.id } }
-        }
-        return matches.sorted { $0[0].size == $1[0].size ? $0[0].id < $1[0].id : $0[0].size > $1[0].size }
+        try report(files, scan: nil, includeLinks: includeLinks).groups.map(\.members)
+    }
+
+    public static func review(_ snapshot: Snapshot, under root: URL) throws -> DuplicateReport {
+        guard let scan = snapshot.scan else { throw Index.OutdatedScan() }
+        try scan.validate(root)
+        let result = try report(snapshot.entries, scan: scan, includeLinks: true)
+        try scan.validate(root)
+        return result
+    }
+
+    private static func report(_ files: [Entry], scan: ScanStamp?, includeLinks: Bool) throws -> DuplicateReport {
+        try DuplicateReport(files, scan: scan, includeLinks: includeLinks,
+                            digest: { try digest($0).map { Data($0) } },
+                            fingerprint: { Data(SHA256.hash(data: $0)).base64EncodedString() })
     }
     private static func digest(_ file: Entry) throws -> SHA256.Digest? {
         let url = URL(fileURLWithPath: file.id, isDirectory: false)

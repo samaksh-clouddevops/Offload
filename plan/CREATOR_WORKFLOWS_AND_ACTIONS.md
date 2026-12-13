@@ -1,6 +1,6 @@
 # Creator workflows, batch backup and direct actions
 
-**Status: planned; not a claim that these features are shipped.** This plan captures the requested Music Projects, Media Library, Installer Review, Transfers and Recommendations improvements. A verified Drive backup does not by itself authorize local removal.
+**Status: local implementation in progress; not shipped.** See the [implementation tracker](IMPLEMENTATION_TRACKER.md) for validation and remaining work. Automatic protection covers explicitly enrolled projects, not newly discovered sibling folders. Installer and local-copy reviews are read-only. A verified Drive backup does not by itself authorize local removal.
 
 ## Product outcome
 

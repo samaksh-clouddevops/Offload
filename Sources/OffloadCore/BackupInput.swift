@@ -57,6 +57,11 @@ public struct BackupInput: Codable, Sendable, Identifiable {
     public let folder: Bool
     public let fingerprint: Data
     public let project: ProjectSource?
+    // Local journal only. A Drive manifest is never authority for a write on this Mac.
+    let originalParentIdentity: String?
+    public let mediaFolders: [String]?
+    public let mediaCategory: String?
+    let mediaModified: Date?
 
     static func fingerprint(_ members: [Member]) throws -> Data {
         let encoder = JSONEncoder()
@@ -69,9 +74,14 @@ public struct BackupInput: Codable, Sendable, Identifiable {
         return Data(SHA256.hash(data: try encoder.encode(inventory)))
     }
 
-    init(grant: BackupGrant, members: [Member], project: ProjectSource? = nil) throws {
+    init(grant: BackupGrant, members: [Member], project: ProjectSource? = nil,
+         mediaFolders: [String]? = nil, mediaCategory: String? = nil) throws {
         self.grant = grant
         self.project = project
+        originalParentIdentity = try? BackupGrant.identity(URL(fileURLWithPath: grant.path).deletingLastPathComponent())
+        self.mediaFolders = mediaFolders
+        self.mediaCategory = mediaCategory
+        mediaModified = mediaFolders == nil ? nil : members.first?.modified
         fingerprint = try Self.fingerprint(members)
         folder = members.first?.digest == nil
         files = members.count { $0.digest != nil }
@@ -91,6 +101,24 @@ public struct BackupBatch: Sendable {
     public let skipped: [String]
     public let bytes: Int64
 
+    /// A skipped item must be visible before confirmation, not silently lost on enqueue.
+    public func queueable(jobs: [Transfer], rules: [BackupSchedule], automatic: Bool) throws -> Self {
+        var occupied = Set(jobs.compactMap { job in
+            job.account == account && (job.state.active || job.state == .queued) ? job.input?.grant.identity : nil
+        })
+        if automatic { occupied.formUnion(rules.map(\.grant.identity)) }
+        var accepted = [BackupInput](), excluded = skipped
+        for item in items {
+            if automatic, let source = item.project, !source.unresolved.isEmpty {
+                excluded.append(item.id + ": missing required files: " + source.unresolved.joined(separator: ", "))
+            } else if !occupied.insert(item.grant.identity).inserted {
+                excluded.append(item.id + ": already queued, selected or enrolled")
+            } else { accepted.append(item) }
+        }
+        return try Self(account: account, label: label, available: available, items: accepted, skipped: excluded,
+                        bytes: Self.sum(accepted.map(\.bytes)))
+    }
+
     static func sum(_ values: [Int64]) throws -> Int64 {
         try values.reduce(0) { total, value in
             let (next, overflow) = total.addingReportingOverflow(value)
@@ -109,9 +137,20 @@ public struct BackupBatch: Sendable {
 }
 
 extension ArchiveEngine {
-    func review(_ urls: [URL], account: DriveAccount, protected: URL, project: ProjectArchiveReview? = nil) throws -> BackupBatch {
+    func review(_ urls: [URL], account: DriveAccount, protected: URL, project: ProjectArchiveReview? = nil,
+                projects: [ProjectArchiveReview] = [], media: MediaReview? = nil) throws -> BackupBatch {
         var items = [BackupInput](), skipped = [String]()
-        for url in BackupBatch.roots(urls) {
+        let requests = Dictionary(grouping: projects, by: { $0.folder.path })
+        try require([project != nil, !projects.isEmpty, media != nil].count(where: { $0 }) <= 1, "Mixed review types.")
+        if !projects.isEmpty {
+            try require(requests.count == projects.count && urls.count == projects.count && Set(requests.keys) == Set(urls.map(\.path)), "Review every project separately.")
+        }
+        if let media {
+            try require(urls.count == media.entries.count && Set(media.entries.keys) == Set(urls.map(\.path)), "Review each media file once.")
+        }
+        // Project roots are separate approvals, even when one project contains another.
+        let roots = projects.isEmpty && media == nil ? BackupBatch.roots(urls) : urls
+        for url in roots {
             try Task.checkCancellation()
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -121,6 +160,15 @@ extension ArchiveEngine {
                 if let project {
                     let source = try project.inspect(urls, account: account.key, inspection: inspection)
                     items.append(try BackupInput(grant: grant, members: source.members, project: source))
+                } else if let request = requests[url.path]?.first {
+                    let source = try request.inspect([url], account: account.key, inspection: inspection)
+                    items.append(try BackupInput(grant: grant, members: source.members, project: source))
+                } else if let media {
+                    let (entry, folders) = try media.validate(url)
+                    let members = try inventory(url)
+                    try require(members.count == 1 && members.first?.digest != nil, "Select a local media file.")
+                    _ = try media.validate(url)
+                    items.append(try BackupInput(grant: grant, members: members, mediaFolders: folders, mediaCategory: entry.category))
                 } else {
                     items.append(try BackupInput(grant: grant, members: inventory(url)))
                 }

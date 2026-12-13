@@ -42,12 +42,16 @@ struct ProjectRecords: View {
                 Text("Available locally · Drive backup verified")
             }
             Text("\(record.files) archived files · \(bytes(record.bytes)) in Drive · \(record.archived.formatted())")
+            Text("Original location: " + record.source.root).textSelection(.enabled)
             Text(record.location.rawValue + " · " + record.id.uuidString).font(.caption).textSelection(.enabled)
             DisclosureGroup("Archive inventory and dependency warnings") { ProjectInventory(source: record.source) }
             if let item = library.item(record.id) {
+                if verified && !uncertain {
+                    OriginalRestoreButton(item: item) { request = SaveReviewRequest(item) }
+                }
                 WorkspaceActionGroup {
                     Button("Verify in Drive") { library.verify([item]) }.workspaceButton().disabled(library.job != nil || library.stale)
-                    Button("Restore to This Mac…") { request = SaveReviewRequest(item) }
+                    Button("Save to Another Folder…") { request = SaveReviewRequest(item) }
                         .workspaceButton(prominent: true).disabled(library.job != nil || !verified)
                     if verified, let link = record.driveURL { Link("Show in Drive", destination: link) }
                 }

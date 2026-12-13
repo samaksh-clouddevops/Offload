@@ -60,5 +60,13 @@ private final class ScriptedDrive: URLProtocol, @unchecked Sendable {
     await #expect(throws: ArchiveFailure.self) { _ = try await drive.upload(url,name:"sample",key:"test",parent:"root") }
     #expect(try await drive.account() == expected)
     #expect(try await drive.folder(tag: "root", name: "Offload", parent: nil) == "root")
-    #expect(try await drive.upload(url,name:"sample",key:"test",parent:"root") == "completed")
+    let (offsets, sink) = AsyncStream<Int64>.makeStream()
+    let result = try await drive.upload(url, name: "sample", key: "test", parent: "root",
+                                        resuming: { sink.yield($0) }, acknowledged: { bytes in
+        if bytes == 8_388_608 { Issue.record("A resume offset is not newly transferred data") }
+    })
+    sink.finish()
+    var baselines = [Int64]()
+    for await offset in offsets { baselines.append(offset) }
+    #expect(result == "completed" && baselines == [8_388_608])
 }

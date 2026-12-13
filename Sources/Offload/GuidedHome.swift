@@ -8,6 +8,8 @@ struct GuidedHome: View {
     @Binding var page: SectionName?
     let choose: () -> Void
     let busy: Bool
+    let rescan: () -> Void
+    @Binding var upload: BackupSelection?
     let explore: (StorageRecommendation?, String) -> Void
     private let library = CloudLibrary.shared
     @State private var report: GuidedStorage?
@@ -142,6 +144,40 @@ struct GuidedHome: View {
         }
     }
 
+    private func action(for group: StorageRecommendation) -> CreatorAction {
+        group.nextAction(current: root != nil && snapshot.scan?.current == true,
+                         connected: library.signedIn && library.catalog != nil, stale: library.stale)
+    }
+
+    private func perform(_ action: CreatorAction, for group: StorageRecommendation) {
+        guard !busy, loaded == revision, action == self.action(for: group),
+              report?.refreshAt.map({ $0 > Date() }) ?? true else { return }
+        switch action {
+        case .rescan: if root == nil { choose() } else { rescan() }
+        case .connect: page = .cloud
+        case .refresh:
+            page = .cloud
+            library.run("Refreshing catalog…") { try await library.refresh() }
+        case .keep: save(group)
+        case .inspect, .compare, .dependencies: explore(group, "")
+        case .project, .media, .files:
+            guard library.canReviewBackup, let account = library.catalog?.accountKey,
+                  let root, let scan = snapshot.scan, scan.current else { return }
+            let entries = snapshot.entries.filter { group.members.contains($0.id) }
+            guard entries.count == group.members.count else { return }
+            let guided = GuidedSelection(group: group, snapshot: snapshot, entries: entries, library: library)
+            if action == .project {
+                let folder = URL(fileURLWithPath: group.folder, isDirectory: true)
+                let sessions = entries.filter { $0.category == "DAW sessions" }.map { String($0.id.dropFirst(group.folder.count + 1)) }
+                let project = ProjectArchiveReview(folder: folder, account: account, scan: scan, scope: root, required: sessions.sorted())
+                upload = BackupSelection(urls: [folder], scope: root, guided: guided, project: project, location: .music)
+            } else {
+                let media = action == .media ? MediaReview(scope: root, scan: scan, entries: entries) : nil
+                upload = BackupSelection(urls: entries.map(\.url), scope: root, guided: guided, media: media)
+            }
+        }
+    }
+
     @ViewBuilder private func recommendations(_ groups: [StorageRecommendation]) -> some View {
         let inbox = page == .recommendations
         let saved = decisions
@@ -169,10 +205,11 @@ struct GuidedHome: View {
             else { Button("Browse All Files", systemImage: "doc.text.magnifyingglass") { explore(nil, "") } }
         } else {
             ForEach(displayed.prefix(inbox ? displayed.count : 1)) { group in
-                RecommendationRow(group: group) { explore(group, "") }
-                if group.isProject && !inbox {
-                    Button("Check the whole project in Music Projects", systemImage: "pianokeys") { page = .projects }
-                }
+                let next = action(for: group)
+                RecommendationRow(group: group, next: next, scanned: snapshot.date,
+                    blocked: busy || (next == .refresh && library.job != nil) ||
+                        ([CreatorAction.project, .media, .files].contains(next) && !library.canReviewBackup),
+                    perform: { perform(next, for: group) }, review: { explore(group, "") })
                 if group.isProject && inbox {
                     let marked = finished[key(group)].map { $0 == fingerprint(group) } ?? false
                     Toggle("I’ve completed this project · applies only to this evidence, not a cleanup approval", isOn: Binding(
@@ -264,6 +301,10 @@ extension StorageRecommendation {
 
 private struct RecommendationRow: View {
     let group: StorageRecommendation
+    let next: CreatorAction
+    let scanned: Date
+    let blocked: Bool
+    let perform: () -> Void
     let review: () -> Void
 
     var body: some View {
@@ -274,6 +315,8 @@ private struct RecommendationRow: View {
                     .font(.title3.bold()).lineLimit(1).truncationMode(.middle)
                 Text(group.folder).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                 Text(group.explanation).fixedSize(horizontal: false, vertical: true)
+                Text(next.outcome).fixedSize(horizontal: false, vertical: true)
+                Text("Scanned \(scanned.formatted()) · \(group.decision.confidence.rawValue) confidence").font(.caption)
                 ViewThatFits(in: .horizontal) {
                     HStack { details; Spacer(); action }
                     VStack(alignment: .leading) { details; action }
@@ -292,7 +335,12 @@ private struct RecommendationRow: View {
     }
 
     private var action: some View {
-        Button("Review Files", action: review).workspaceButton().accessibilityLabel("Review files in \(group.folder)")
+        HStack {
+            Button(next.rawValue, action: perform).workspaceButton(prominent: true).disabled(blocked)
+            if ![CreatorAction.inspect, .dependencies, .compare].contains(next) {
+                Button("Show Files", action: review).workspaceButton()
+            }
+        }
     }
 }
 

@@ -64,9 +64,50 @@ struct ProjectLibrary: View {
     let canUpload: Bool
     let visit: (WorkspaceRoute) -> Void
     let preview: (Entry) -> Void
+    @Binding var selected: Set<String>
+    @Binding var requirements: [String: String]
+    private let library = CloudLibrary.shared
+
+    private var eligible: Set<String> {
+        let pending = Set(library.transfers.filter { $0.upload && ($0.state.active || $0.state == .queued) }.map(\.target))
+        return Set(reviews.keys).subtracting(pending)
+    }
+
+    private func choose(_ paths: Set<String>, automatic: Bool) {
+        guard canUpload, !library.stale, let root, let scan = snapshot.scan, scan.current,
+              let account = library.catalog?.accountKey, !paths.isEmpty, paths.isSubset(of: eligible) else { return }
+        let requests = paths.sorted().map { path in
+            let sessions = reviews[path]?.sessions.map { String($0.id.dropFirst(path.count + 1)) } ?? []
+            let declared = (requirements[path] ?? "").split(whereSeparator: \.isNewline).map(String.init)
+            return ProjectArchiveReview(folder: URL(fileURLWithPath: path, isDirectory: true), account: account,
+                                        scan: scan, scope: root, required: Set(sessions + declared).sorted())
+        }
+        upload = BackupSelection(urls: requests.map(\.folder), scope: root, automatic: automatic,
+                                 projects: requests, location: .music)
+    }
+
+    private func batchControls(_ visible: Set<String>, allowed: Set<String>) -> some View {
+        let chosen = selected.intersection(allowed)
+        return VStack(alignment: .leading, spacing: 6) {
+            WorkspaceActionGroup {
+                Button("Select Visible") { selected = visible.intersection(allowed) }
+                Button("Select All Eligible (\(allowed.count))") { selected = allowed }
+                Button("Clear Selection") { selected = [] }.disabled(selected.isEmpty)
+            }
+            Text("\(chosen.count) selected · \(chosen.subtracting(visible).count) outside filters. Whole folders, including hidden files, are checked before approval.").font(.caption)
+            WorkspaceActionGroup {
+                Button("Back Up Selected Projects…") { choose(chosen, automatic: false) }.workspaceButton(prominent: true)
+                Button("Automatically Back Up Music Projects…") { choose(chosen, automatic: true) }
+                    .workspaceButton().disabled(snapshot.scan?.coverage.status != .withinPolicy)
+            }.disabled(!canUpload || chosen.isEmpty || library.stale || snapshot.scan?.current != true)
+        }
+        .onChange(of: allowed, initial: true) { selected.formIntersection(allowed) }
+    }
 
     var body: some View {
         let groups = Dictionary(grouping: files, by: \.project)
+        let allowed = eligible
+        batchControls(Set(groups.keys), allowed: allowed)
         Text("Open a project to compare sessions or review a folder backup. Dates and names don’t prove a final version. External samples, plug-ins and licenses are not verified.")
             .font(.callout).foregroundStyle(.secondary)
         ScrollView {
@@ -75,10 +116,14 @@ struct ProjectLibrary: View {
                 ForEach(groups.keys.sorted(), id: \.self) { path in
                     if let members = groups[path], let review = reviews[path] {
                         VStack(alignment: .leading, spacing: 10) {
+                            Toggle("Select \(path)", isOn: Binding(get: { selected.contains(path) }, set: { value in
+                                if value { selected.insert(path) } else { selected.remove(path) }
+                            })).toggleStyle(.checkbox).disabled(!allowed.contains(path))
                             project(path, members, review)
                             ProjectPanel(folder: URL(fileURLWithPath: path, isDirectory: true), review: review,
                                          families: families[path] ?? [], snapshot: snapshot, root: root,
-                                         upload: $upload, canUpload: canUpload)
+                                         upload: $upload, canUpload: canUpload, dependencies: Binding(
+                                            get: { requirements[path] ?? "" }, set: { requirements[path] = $0 }))
                         }.padding(16).guideSurface(tint: .purple)
                     }
                 }

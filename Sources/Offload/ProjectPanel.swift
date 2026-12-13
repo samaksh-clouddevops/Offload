@@ -14,7 +14,7 @@ struct ProjectPanel: View {
     @State private var comparing = false
     @State private var evidence = [String: DuplicateDetector.Evidence]()
     @State private var issue = ""
-    @State private var dependencies = ""
+    @Binding var dependencies: String
     @AppStorage("keptProjects") private var kept = Data()
     #if OFFLOAD_LOCAL_CLEANUP
     @State private var selected: URL?

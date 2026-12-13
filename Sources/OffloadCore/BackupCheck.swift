@@ -52,6 +52,13 @@ public struct BackupCheck: Sendable {
         return files[entry.id]?.matches(entry) == true ? .backed : .unknown
     }
 
+    /// Logical size only, never a promise of reclaimed space or permission to remove a file.
+    public func reviewBytes(for entry: Entry, at now: Date) -> Int64? {
+        guard entry.project == nil, path == entry.id, status(for: entry, at: now) == .backed,
+              let file = files[entry.id], file.links == 1 else { return nil }
+        return file.bytes
+    }
+
     public func status(at now: Date = Date()) -> BackupStatus {
         guard now >= checked, now.timeIntervalSince(checked) < Self.lifetime else { return .unknown }
         if local == .changed {
@@ -106,6 +113,26 @@ struct CheckedFile: Sendable {
 
     func matches(_ entry: Entry) -> Bool {
         entry.identity == identity && entry.size == bytes && modified != nil && entry.modified == modified
+    }
+}
+
+extension BackupInput {
+    /// The archive has verified the remote copy and rehashed the local inventory. Do not
+    /// carry that result over to an item replaced between verification and publication.
+    public func completedMediaCheck(version: UUID, verified: Date) throws -> BackupCheck? {
+        guard !folder, mediaFolders != nil, let mediaModified else { return nil }
+        let url = try grant.resolve()
+        let access = try grant.start(url)
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let fresh = URL(fileURLWithPath: id, isDirectory: false)
+        guard let info = try RestoreFolder.info(fresh), info.st_mode & S_IFMT == S_IFREG,
+              RestoreFolder.isLocal(fresh, info), info.st_size == bytes,
+              try fresh.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate == mediaModified,
+              try BackupGrant.identity(fresh) == grant.identity else { return nil }
+        let file = CheckedFile(identity: "\(info.st_dev)-\(info.st_ino)", bytes: bytes, allocated: 0,
+                               links: Int(info.st_nlink), modified: mediaModified)
+        return BackupCheck(version: version, path: id, local: .identical, remoteVerified: verified,
+                           checked: Date(), files: [id: file])
     }
 }
 

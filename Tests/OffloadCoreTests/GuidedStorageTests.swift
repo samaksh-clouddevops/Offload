@@ -55,6 +55,42 @@ private func recommendations(_ entries: [Entry], skipped: Int = 0, checks: [UUID
     #expect(BackupLocation.photos.components == ["Personal Media", "Photos"])
 }
 
+@Test func creatorActionsRespectFreshnessAndEvidence() throws {
+    let clip = media("/Clips/track.wav"), session = media("/Mix/Song.flp", project: "/Mix")
+    let group = try #require(try recommendations([clip]).groups.first)
+    #expect(group.nextAction(current: false, connected: true, stale: false) == .rescan)
+    #expect(group.nextAction(current: true, connected: false, stale: true) == .connect)
+    #expect(group.nextAction(current: true, connected: true, stale: true) == .refresh)
+    #expect(group.nextAction(current: true, connected: true, stale: false) == .media)
+    func action(_ entry: Entry, skipped: Int = 0, changed: Bool = false) throws -> CreatorAction {
+        let check = BackupCheck(version: UUID(), path: entry.id, local: .changed, remoteVerified: nil, checked: scanDate, files: [:])
+        let result = try recommendations([entry], skipped: skipped, checks: changed ? [check.version: check] : [:])
+        return try #require(result.groups.first).nextAction(current: true, connected: true, stale: false)
+    }
+    #expect(try action(session) == .project)
+    #expect(try action(session, skipped: 1) == .dependencies)
+    #expect(try action(session, changed: true) == .compare)
+    #expect(try action(clip, changed: true) == .inspect)
+    #expect(try action(media(session.id, days: 1, project: "/Mix")) == .keep)
+}
+
+@Test func creatorSpaceEstimateRequiresFreshSingleFileEvidence() {
+    let clip = media("/Clips/track.wav")
+    func check(links: Int = 1, remote: Date? = scanDate, path: String? = nil) -> BackupCheck {
+        let file = CheckedFile(identity: clip.identity, bytes: clip.size, allocated: 4096, links: links, modified: clip.modified)
+        return BackupCheck(version: UUID(), path: path ?? clip.id, local: .identical, remoteVerified: remote,
+                           checked: scanDate, files: [clip.id: file])
+    }
+    let verified = check()
+    #expect(verified.reviewBytes(for: clip, at: scanDate) == clip.size)
+    #expect(verified.reviewBytes(for: clip, at: scanDate.addingTimeInterval(BackupCheck.lifetime)) == nil)
+    #expect(verified.reviewBytes(for: media(clip.id, size: 20), at: scanDate) == nil)
+    #expect(verified.reviewBytes(for: media(clip.id, project: "/Clips"), at: scanDate) == nil)
+    #expect(check(links: 2).reviewBytes(for: clip, at: scanDate) == nil)
+    #expect(check(remote: nil).reviewBytes(for: clip, at: scanDate) == nil)
+    #expect(check(path: "/Clips").reviewBytes(for: clip, at: scanDate) == nil)
+}
+
 @Test func guidedReviewLargeArchiveBoundaryAndDestination() throws {
     func archive(_ name: String, _ size: Int64) -> Entry {
         let file = media("/Old/" + name)
@@ -65,6 +101,7 @@ private func recommendations(_ entries: [Entry], skipped: Int = 0, checks: [UUID
     let report = try recommendations([small, big])
     #expect(report.groups.first?.members == [big.id])
     #expect(report.groups.first?.reason == .largeArchive)
+    #expect(report.groups.first?.nextAction(current: true, connected: true, stale: false) == .files)
     #expect(BackupLocation.suggested(for: big) == .archives)
 }
 

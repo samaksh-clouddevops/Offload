@@ -9,7 +9,9 @@ public struct TransferUpdate: Sendable {
     public let state: TransferState
     public let bytes: Int64
     public let detail: String
-    init(_ state: TransferState, _ bytes: Int64, _ detail: String) {
+    public let resetRate: Bool
+    init(_ state: TransferState, _ bytes: Int64, _ detail: String, resetRate: Bool = false) {
+        self.resetRate = resetRate
         self.state = state; self.bytes = bytes; self.detail = detail
     }
     public init(_ event: RestoreProgress) {
@@ -41,6 +43,15 @@ public struct Transfer: Codable, Identifiable, Sendable {
     // Optional for journals created before repair tracking was added.
     public var pendingRepair: Bool?
     public private(set) var approval: GuidedApproval?
+    public private(set) var projectApprovals: [GuidedApproval]?
+    public private(set) var batchID: UUID?
+    public var phase: String {
+        switch state {
+        case .running: upload ? "Uploading" : "Downloading"
+        case .saving: "Installing"
+        default: state.rawValue.capitalized
+        }
+    }
     // Missing for journals written before destination selection.
     private var managedLocation: BackupLocation?
     public var location: BackupLocation { approval?.location ?? managedLocation ?? .standard }
@@ -48,10 +59,12 @@ public struct Transfer: Codable, Identifiable, Sendable {
     public var upload: Bool { input != nil }
 
     public init(_ input: BackupInput, account: String, series: UUID, schedule: UUID? = nil, approval: GuidedApproval? = nil,
-                location: BackupLocation = .standard) {
+                location: BackupLocation = .standard, batchID: UUID? = nil, projectApprovals: [GuidedApproval]? = nil) {
         id = UUID(); version = id; created = Date()
+        self.batchID = batchID
         self.account = account; self.input = input; self.series = series; self.schedule = schedule
         self.approval = approval
+        self.projectApprovals = projectApprovals
         managedLocation = approval == nil ? location : nil
         total = input.bytes; target = input.id; export = false
     }
@@ -148,11 +161,12 @@ public struct TransferBook: Codable, Sendable {
     }
 
     public mutating func enqueue(_ input: BackupInput, schedule: UUID? = nil, approval: GuidedApproval? = nil,
-                                 location: BackupLocation = .standard) {
+                                 location: BackupLocation = .standard, batchID: UUID? = nil,
+                                 projectApprovals: [GuidedApproval]? = nil) {
         if jobs.contains(where: { $0.input?.grant.identity == input.grant.identity && ($0.state.active || $0.state == .queued) }) { return }
         let previous = latest(input.grant)
         jobs.append(Transfer(input, account: account, series: previous?.series ?? UUID(), schedule: schedule,
-                             approval: approval, location: location))
+                             approval: approval, location: location, batchID: batchID, projectApprovals: projectApprovals))
     }
 }
 

@@ -16,6 +16,10 @@ struct Explorer: View {
     @SceneStorage("fileColumns") private var columns = TableColumnCustomization<IndexedFile>()
     @SceneStorage("fileInspector") private var inspector = false
     @SceneStorage("mediaGrid") private var grid = true
+    @State private var requirements = [String: String]()
+    @State private var selectedProjects = Set<String>()
+    @State private var localReview: LocalCopySelection?
+    @State private var showingVersions = false
     @AppStorage("thumbnailSize") private var side = 110.0
     @AppStorage("layoutRevision") private var layout = 0
     @FocusState private var searching: Bool
@@ -49,7 +53,7 @@ struct Explorer: View {
                         checks: library.checks.mapValues(\.checked), pins: library.pins,
                         reliable: library.catalog != nil && !library.stale && library.historyWarning == nil, clock: clock)
     }
-    private var canUpload: Bool { library.job == nil && library.historyWarning == nil && library.catalog != nil && upload == nil }
+    private var canUpload: Bool { library.canReviewBackup && upload == nil }
     private var showingGrid: Bool { route.page == .media && grid }
     private var folder: URL? { route.query.folder }
 
@@ -59,6 +63,24 @@ struct Explorer: View {
         let selection = FileSelection(visible: ready ? files : [], ids: route.selected)
         VStack(alignment: .leading, spacing: 8) {
             controls
+            if ready && route.page == .media {
+                WorkspaceActionGroup {
+                    Button("Back Up Selected…") { backup(selection.rows) }.workspaceButton(prominent: true)
+                        .disabled(!canUpload || selection.rows.isEmpty || snapshot.scan?.current != true)
+                    Button("Back Up All Eligible Media…") {
+                        mediaBackup(snapshot.entries.filter { ["Audio", "Images", "Video"].contains($0.category) })
+                    }.workspaceButton().disabled(!canUpload || snapshot.scan?.current != true)
+                    Button("Review Local Copies…") {
+                        localReview = LocalCopySelection(files: selection.rows.map(\.entry), installers: false)
+                    }.workspaceButton().disabled(selection.rows.isEmpty)
+                }
+                Text("All eligible media includes files outside these filters in the scanned folder. Local copies stay on this Mac.").font(.caption)
+            }
+            if ready && route.page == .review {
+                Button("Review Selected Installers…") {
+                    localReview = LocalCopySelection(files: selection.rows.map(\.entry), installers: true)
+                }.workspaceButton().disabled(selection.rows.isEmpty)
+            }
             if ready && route.page == .explorer { versionGroups }
             if let issue { ContentUnavailableView(issue, systemImage: "exclamationmark.triangle") }
             else if !ready { ProgressView("Filtering indexed files…").frame(maxWidth: .infinity, maxHeight: .infinity) }
@@ -70,6 +92,9 @@ struct Explorer: View {
                     .workspaceBar { selectionBar(selection) }
             }
         }
+        .sheet(item: $localReview) { LocalCopyReview(selection: $0) }
+        .onChange(of: library.catalog?.accountKey) { localReview = nil; requirements = [:]; selectedProjects = [] }
+        .onChange(of: route.projectScope, initial: true) { showingVersions = route.projectScope != nil }
         .inspector(isPresented: $inspector) {
             FileInspector(selection: selection, snapshot: snapshot, root: root, folder: folder, group: route.group,
                           refresh: refresh, canRefresh: canRefresh, preview: preview, backup: { backup(selection.rows) },
@@ -193,10 +218,10 @@ struct Explorer: View {
                     let paths = Set(rows.compactMap(\.entry.project))
                     var all = ExplorerQuery(); all.collection = .projects; all.sort = []
                     let members = try all.results(snapshot, checks: checks, pins: current.pins, now: now)
-                    for (path, group) in Dictionary(grouping: members, by: \.project) where paths.contains(path) {
+                    for (path, group) in Dictionary(grouping: members, by: \.project) where current.query.collection == .projects || paths.contains(path) {
                         try Task.checkCancellation()
                         reviews[path] = ProjectReview(members: group)
-                        if let scope {
+                        if let scope, paths.contains(path) {
                             let related = try RevisionFamily.groups(group.map(\.entry), under: scope)
                             if !related.isEmpty { families[path] = related }
                         }
@@ -221,7 +246,7 @@ struct Explorer: View {
     @ViewBuilder private var versionGroups: some View {
         let paths = route.projectScope.map { [$0] } ?? families.keys.sorted()
         if !paths.isEmpty {
-            DisclosureGroup("Review versions · Whole projects, including filtered sessions") {
+            DisclosureGroup("Review versions · Whole projects, including filtered sessions", isExpanded: $showingVersions) {
                 ScrollView {
                     LazyVStack(alignment: .leading) {
                         ForEach(paths, id: \.self) { path in
@@ -229,7 +254,8 @@ struct Explorer: View {
                                 Text(path).font(.headline).textSelection(.enabled)
                                 ProjectPanel(folder: URL(fileURLWithPath: path, isDirectory: true), review: review,
                                              families: families[path] ?? [], snapshot: snapshot, root: root,
-                                             upload: $upload, canUpload: canUpload)
+                                             upload: $upload, canUpload: canUpload, dependencies: Binding(
+                                                get: { requirements[path] ?? "" }, set: { requirements[path] = $0 }))
                             }
                         }
                     }
@@ -284,7 +310,8 @@ struct Explorer: View {
     @ViewBuilder private func content(_ selection: FileSelection) -> some View {
         if route.page == .projects {
             ProjectLibrary(files: files, reviews: projects, families: families, snapshot: snapshot,
-                           root: root, upload: $upload, canUpload: canUpload, visit: visit, preview: preview)
+                           root: root, upload: $upload, canUpload: canUpload, visit: visit, preview: preview,
+                           selected: $selectedProjects, requirements: $requirements)
         } else {
             ScrollViewReader { reader in
                 Group {
@@ -361,8 +388,15 @@ struct Explorer: View {
         var next = route; next.query.folder = folder; next.query.direct = false
         next.selected = []; next.anchor = nil; visit(next)
     }
+    private func mediaBackup(_ entries: [Entry]) {
+        guard canUpload, let root, let scan = snapshot.scan, scan.current, !entries.isEmpty else {
+            message = "Rescan this folder before backing up media."; return
+        }
+        upload = BackupSelection(urls: entries.map(\.url), scope: root, media: MediaReview(scope: root, scan: scan, entries: entries))
+    }
     private func backup(_ rows: [IndexedFile]) {
         guard canUpload, !rows.isEmpty, loaded == revision else { return }
+        if route.page == .media { mediaBackup(rows.map(\.entry)); return }
         var selection = BackupSelection(urls: rows.map(\.entry.url), scope: root)
         if let group = route.group {
             selection.guided = GuidedSelection(group: group, snapshot: snapshot, entries: rows.map(\.entry), library: library)

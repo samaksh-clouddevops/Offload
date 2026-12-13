@@ -26,7 +26,9 @@ struct SimulatedTrash: ProjectTrash {
     book = initial; book.checks[item.id] = nil; try snapshot.persist(book)
     #expect(throws: (any Error).self) { try commit() }
     let input = try #require(initial.jobs.first?.input)
-    book = initial; book.schedules.append(try BackupSchedule(input, minutes: 15)); try snapshot.persist(book)
+    book = initial
+    book.schedules.append(try BackupSchedule(input, minutes: 15, conditions: ProjectConditions(), projectScan: review.stamp))
+    try snapshot.persist(book)
     #expect(throws: (any Error).self) { try commit() }
     try snapshot.persist(initial)
     f.defaults.set(try JSONEncoder().encode([f.folder.path]), forKey: "keptProjects")

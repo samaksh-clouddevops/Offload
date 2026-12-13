@@ -222,6 +222,8 @@ actor Drive: RecoverySource {
             try Task.checkCancellation()
             var req = URLRequest(url: remote, cachePolicy: .reloadIgnoringLocalCacheData)
             req.setValue("Bearer "+(try await tokenProvider(attempt == 1)),forHTTPHeaderField:"Authorization")
+            // A retry starts a new temporary file, not a continuation of the last one.
+            progress(0)
             let (temp,response) = try await transport.download(for: req, delegate: DriveDownloadProgress(report: progress))
             defer { try? FileManager.default.removeItem(at:temp) }
             try Task.checkCancellation()
@@ -240,6 +242,11 @@ actor Drive: RecoverySource {
         try await upload(url, name: name, key: key, parent: parent, acknowledged: { _ in })
     }
     func upload(_ url: URL, name: String, key: String, parent: String,
+                acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String {
+        try await upload(url, name: name, key: key, parent: parent, resuming: acknowledged, acknowledged: acknowledged)
+    }
+    func upload(_ url: URL, name: String, key: String, parent: String,
+                resuming: @escaping @Sendable (Int64) -> Void,
                 acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String {
         guard let account = uploadAccount else { throw ArchiveFailure.reason("Verify the Drive account before uploading.") }
         _ = try itemURL(parent)
@@ -296,8 +303,9 @@ actor Drive: RecoverySource {
                     let range = http.value(forHTTPHeaderField:"Range")
                     let end = range?.split(separator:"-").last.flatMap { Int($0) } ?? -1
                     try require(end >= -1 && end < size && (probe || end+1 > offset),"Drive acknowledged an invalid byte range.")
-                    offset = end+1; probe = false
-                    acknowledged(Int64(offset))
+                    offset = end+1
+                    if probe { resuming(Int64(offset)) } else { acknowledged(Int64(offset)) }
+                    probe = false
                 default: throw URLError(.networkConnectionLost)
                 }
             } catch let error as URLError where retries < 4 && error.code != .cancelled {

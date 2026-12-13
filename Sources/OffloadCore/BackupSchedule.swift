@@ -81,15 +81,39 @@ public struct BackupSchedule: Codable, Identifiable, Sendable {
     public let grant: BackupGrant
     public let minutes: Int
     private let managedLocation: BackupLocation?
+    public let conditions: ProjectConditions?
+    private let projectScan: ScanStamp?
+    private let required: [String]?
+    var projectPaths: [String]? { required }
     public var location: BackupLocation { managedLocation ?? .standard }
     public var paused = false
     public var next: Date
     public var note = "Waiting for first check"
 
-    public init(_ input: BackupInput, minutes: Int, now: Date = Date(), location: BackupLocation = .standard) throws {
+    public init(_ input: BackupInput, minutes: Int, now: Date = Date(), location: BackupLocation = .standard,
+                conditions: ProjectConditions? = nil, projectScan: ScanStamp? = nil) throws {
         try require(input.folder && [15, 60, 1440].contains(minutes), "Choose a folder and a supported interval.")
+        try require((input.project == nil) == (conditions == nil) && input.project?.unresolved.isEmpty != false,
+                    "Resolve missing project requirements before enabling automatic backup.")
+        if input.project != nil {
+            guard let projectScan, projectScan.current, projectScan.coverage.status == .withinPolicy,
+                  URL(fileURLWithPath: input.id).pathComponents.starts(with: URL(fileURLWithPath: projectScan.scope).pathComponents)
+            else { throw ArchiveFailure.reason("Rescan the selected project folder before enabling automatic backup.") }
+        }
+        self.projectScan = input.project == nil ? nil : projectScan
+        self.conditions = conditions
+        required = input.project?.required
         id = UUID(); grant = input.grant; self.minutes = minutes; next = now
         managedLocation = location
+    }
+
+    func validateScope(for folder: URL) throws {
+        guard conditions != nil || required != nil else { return }
+        guard conditions != nil, required != nil, let projectScan,
+              Scanner.pathIdentity(folder) == Scanner.pathIdentity(URL(fileURLWithPath: grant.path)) else {
+            throw ArchiveFailure.reason("Stop this rule and review the project again.")
+        }
+        try projectScan.validateEnrollment(for: folder)
     }
 
     public func due(at now: Date, jobs: [Transfer]) -> Bool {
@@ -110,13 +134,22 @@ extension ArchiveEngine {
         let root = try grant.resolve()
         let access = try grant.start(root)
         defer { if access { root.stopAccessingSecurityScopedResource() } }
+        try schedule.validateScope(for: root)
         try BackupPolicy.check(root, protected: protected, automatic: true)
-        let first = try inventory(root)
-        let input = try BackupInput(grant: grant, members: first)
+        let input: BackupInput
+        if let paths = schedule.projectPaths {
+            let project = try ProjectSource(folder: root, required: paths, inspection: inspection)
+            try require(project.unresolved.isEmpty && project.members.contains(where: { $0.digest != nil }),
+                        "Required project files are missing. Check dependencies and rescan.")
+            input = try BackupInput(grant: grant, members: project.members, project: project)
+        } else {
+            input = try BackupInput(grant: grant, members: inventory(root))
+        }
         try require(input.folder, "Choose a folder for scheduled backups.")
-        if input.fingerprint == previous?.fingerprint { return nil }
+        if input.fingerprint == previous?.fingerprint && input.project == previous?.project { return nil }
         try await Task.sleep(for: .seconds(5))
-        try input.validate(inventory(root))
+        if let project = input.project { try project.recheck(root) }
+        else { try input.validate(inventory(root)) }
         return input
     }
 }

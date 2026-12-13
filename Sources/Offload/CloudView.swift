@@ -181,6 +181,7 @@ struct CloudView: View {
         let associated = library.transfers.last { $0.version == item.id && !$0.export && $0.state == .complete }
         return VStack(alignment: .leading, spacing: 5) {
             Text(item.name).font(.headline)
+            OriginalRestoreButton(item: item) { review = SaveReviewRequest(item) }.id(item.id)
             Text("Last check: " + (check?.checked.formatted() ?? "Not checked"))
             Text("Last observed location: " + (check?.path ?? associated?.target ?? "Unknown"))
                 .textSelection(.enabled).lineLimit(2).truncationMode(.middle)
@@ -197,16 +198,18 @@ struct CloudView: View {
                         let phase = switch progress.phase {
                         case .downloading: "Downloading"
                         case .verifying: "Verifying"
-                        case .saving: "Saving"
+                        case .saving: "Installing"
                         }
                         Text("\(phase): \(progress.path)").lineLimit(1).truncationMode(.middle)
                         ProgressView(value: progress.fraction)
+                        if progress.phase == .downloading { TransferRate(offset: progress.downloadedBytes, total: progress.totalBytes) }
                         Text("\(bytes(progress.downloadedBytes)) of \(bytes(progress.totalBytes)) downloaded · \(progress.verifiedFiles) of \(progress.totalFiles) files verified")
                             .font(.caption).monospacedDigit()
                     }
                 } else if let entry = library.transfers.first(where: { $0.state.active }) {
                     VStack(alignment: .leading) {
-                        Text("\(entry.state.rawValue.capitalized): \(entry.detail)").lineLimit(1)
+                        Text("\(entry.phase): \(entry.detail)").lineLimit(1)
+                        if entry.state == .running { TransferRate(offset: entry.bytes, total: entry.total) }
                         ProgressView(value: Double(entry.bytes), total: Double(max(1, entry.total)))
                         Text("\(bytes(entry.bytes)) of \(bytes(entry.total)) · See Transfers").font(.caption)
                     }
