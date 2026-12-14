@@ -1,4 +1,5 @@
 import SwiftUI
+import ServiceManagement
 import UserNotifications
 import OffloadCore
 
@@ -7,13 +8,27 @@ struct Companion: View {
     private let library = CloudLibrary.shared
     var body: some View {
         Text("\(library.transfers.count { $0.state.active }) active · \(library.transfers.count { $0.state == .queued }) queued")
+        if library.offline { Text("Offline · waiting for a connection") }
+        if let entry = library.transfers.first(where: { $0.state.active }) {
+            Text("\(entry.phase) · \(bytes(entry.bytes)) of \(bytes(entry.total))")
+            if entry.state == .running, let rate = library.samples.current(at: ProcessInfo.processInfo.systemUptime) {
+                Text("\(rate / 1_048_576, specifier: "%.1f") MiB/s")
+            }
+            if entry.upload { Button("Pause Current Upload") { library.control(entry, .paused) } }
+        }
+        if let entry = library.transfers.first(where: { $0.upload && $0.state == .paused }) {
+            Button("Resume \((entry.target as NSString).lastPathComponent)") { library.control(entry, .queued) }
+                .disabled(library.historyWarning != nil)
+        }
+        Button("Check Scheduled Folders Now") { library.checkSchedulesNow() }
+            .disabled(library.historyWarning != nil || !library.rules.contains { !$0.paused })
         if library.historyWarning != nil || library.transfers.contains(where: { $0.state == .failed || $0.state == .waiting || $0.needsRepair }) {
             Text("Transfers need attention")
         }
         Button("Open Offload") { openWindow(id: "workspace"); NSApp.activate(ignoringOtherApps: true) }
         Button("Transfers") { openWindow(id: "workspace", value: SectionName.transfers.rawValue); NSApp.activate(ignoringOtherApps: true) }
         Divider()
-        Text("Automatic backup runs only while Offload is open.")
+        Text("Closing windows keeps backups running. Quit stops them.")
         SettingsLink { Text("Settings…") }
         Button("Quit Offload") { NSApp.terminate(nil) }
     }
@@ -60,10 +75,11 @@ struct OffloadSettings: View {
                 Button("Manage Connection…") { openWindow(id: "workspace", value: SectionName.cloud.rawValue) }
                     .workspaceButton()
             }
-            Section("Backups") {
+            Section("Background Backups") {
+                BackgroundSettings()
                 Button("Manage Schedules and Exclusions…") { openWindow(id: "workspace", value: SectionName.transfers.rawValue) }
                     .workspaceButton()
-                Text("Schedules run while Offload is open. Quitting stops automatic checks.").font(.caption)
+                Text("Closing windows keeps Offload running. Quit stops transfers and checks until the next launch.").font(.caption)
             }
             Section("Transfers") {
                 Toggle("Notify me about interrupted transfers", isOn: $alerts)
@@ -84,13 +100,49 @@ struct OffloadSettings: View {
                         Button("Reset Preferences") { decisions = Data() }
                     }
             }
-        }.formStyle(.grouped).frame(width: 510, height: 550)
+        }.formStyle(.grouped).frame(width: 540, height: 620)
     }
 
     private func requestAlerts() async {
         let allowed = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
         denied = allowed != true
         if denied { alerts = false }
+    }
+}
+
+private struct BackgroundSettings: View {
+    private let library = CloudLibrary.shared
+    @State private var login = SMAppService.Status.notRegistered
+    @State private var errorMessage: String?
+    private var packaged: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
+
+    var body: some View {
+        Toggle("Open Offload at login", isOn: Binding(get: { login == .enabled || login == .requiresApproval }, set: setLogin))
+            .disabled(!packaged)
+            .onAppear { if packaged { login = SMAppService.mainApp.status } }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                if packaged { login = SMAppService.mainApp.status }
+            }
+        if !packaged { Text("Open at login requires the packaged Offload app.").font(.caption) }
+        if login == .requiresApproval || errorMessage != nil {
+            Text(errorMessage ?? "Approve Offload in Login Items to finish setup.").font(.caption)
+            Button("Open Login Items…") { SMAppService.openSystemSettingsLoginItems() }
+        }
+        Toggle("Check scheduled folders when files change", isOn: Binding(
+            get: { library.watchChanges }, set: library.setWatching))
+        Text("Applies to enrolled folders only. Checks after changes settle, in addition to timed checks.").font(.caption)
+        Toggle("Retry uploads after network interruptions", isOn: Binding(
+            get: { library.retryUploads }, set: library.setRetryUploads))
+        Text("Up to three retries. Paused uploads, guided approvals and interrupted downloads still need your review.").font(.caption)
+    }
+
+    private func setLogin(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+            errorMessage = nil
+        } catch { errorMessage = "Couldn’t update Open at Login. Check the app location and Login Items permissions." }
+        login = SMAppService.mainApp.status
     }
 }
 

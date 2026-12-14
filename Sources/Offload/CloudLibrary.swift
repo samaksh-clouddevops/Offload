@@ -34,6 +34,16 @@ import CryptoKit
     private var lastPinCheck = Date.distantPast
     private var active: UUID?
     private let signals = ProjectConditionsMonitor()
+    private let watcher = ScheduleWatcher()
+    private var watchAccount: String?
+    private var watchIDs = Set<UUID>()
+    private var watchRevision = 0
+    private var changes = FolderChanges()
+    private var refreshRetry: UploadRetry?
+    private(set) var monitored = Set<UUID>()
+    private(set) var watchChanges = UserDefaults.standard.bool(forKey: "watchScheduledFolders")
+    private(set) var retryUploads = UserDefaults.standard.bool(forKey: "retryNetworkUploads")
+    private(set) var offline = false
     private(set) var samples = TransferSamples()
     var canReviewBackup: Bool {
         signedIn && catalog != nil && !accountUnavailable && historyWarning == nil && (job == nil || active != nil)
@@ -51,6 +61,11 @@ import CryptoKit
     func open() {
         guard !opened else { return }
         opened = true
+        signals.start { [weak self] in
+            guard let self else { return }
+            self.offline = self.signals.online == false
+            self.tick()
+        }
         Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
@@ -59,6 +74,67 @@ import CryptoKit
             }
         }
         retryAccount()
+    }
+
+    func didWake() {
+        syncWatches(restart: true)
+        tick()
+    }
+
+    func setWatching(_ enabled: Bool) {
+        watchChanges = enabled
+        UserDefaults.standard.set(enabled, forKey: "watchScheduledFolders")
+        syncWatches()
+    }
+
+    func setRetryUploads(_ enabled: Bool) {
+        retryUploads = enabled
+        UserDefaults.standard.set(enabled, forKey: "retryNetworkUploads")
+        if !enabled {
+            refreshRetry = nil
+            pauseDisabledRetries()
+        }
+        tick()
+    }
+
+    private func pauseDisabledRetries() {
+        guard !retryUploads, transfers.contains(where: { $0.state == .queued && $0.networkRetry != nil }) else { return }
+        book?.pauseNetworkRetries()
+        persistOutcome()
+    }
+
+    private func syncWatches(restart: Bool = false) {
+        let account = catalog?.accountKey
+        let enabled = watchChanges && historyWarning == nil && signedIn ? rules.filter { !$0.paused } : []
+        let ids = Set(enabled.map(\.id))
+        let reset = restart || account != watchAccount
+        guard reset || ids != watchIDs else { return }
+        if reset { changes = FolderChanges(); monitored = [] }
+        changes.retain(ids)
+        monitored.formIntersection(ids)
+        // A fresh stream cannot tell us what happened while it wasn't listening.
+        for id in ids.subtracting(reset ? [] : watchIDs) { changes.observe(id) }
+        watchIDs = ids; watchAccount = account; watchRevision += 1
+        let revision = watchRevision
+        Task {
+            let started = await watcher.update(enabled, revision: revision, restart: reset) { [weak self] id in
+                Task { @MainActor in
+                    guard let self, self.watchAccount == account, self.watchIDs.contains(id) else { return }
+                    self.changes.observe(id)
+                }
+            }
+            if revision == watchRevision { monitored = started }
+        }
+    }
+
+    func checkSchedulesNow() {
+        let ids = Set(rules.filter { !$0.paused }.map(\.id))
+        guard !ids.isEmpty else { return }
+        do {
+            try change { $0.requestChecks(ids) }
+            changes.consume(ids)
+            tick()
+        } catch { status = error.localizedDescription }
     }
 
     func retryAccount() {
@@ -75,6 +151,7 @@ import CryptoKit
         signedIn = try await cloud.connected()
         let next = signedIn ? try await cloud.cachedCatalog() : nil
         if catalog?.accountKey != next?.accountKey || next == nil {
+            refreshRetry = nil
             projects = []; projectVerification = [:]; projectIssue = nil
             book = nil; checks = [:]; plans = [:]; saved = nil; retry = nil; stale = true
             unsavedHistory = false; unreadableHistory = false
@@ -83,6 +160,8 @@ import CryptoKit
         }
         catalog = next
         accountUnavailable = false
+        pauseDisabledRetries()
+        syncWatches()
         await loadProjects()
     }
 
@@ -109,6 +188,7 @@ import CryptoKit
         do {
             book = try reset ? catalog.recoverTransfers() : catalog.loadTransfers()
             unreadableHistory = false
+            pauseDisabledRetries()
             status = "Transfer history ready."
             tick()
         } catch { status = "Could not read or preserve transfer history. Check disk space and permissions." }
@@ -150,7 +230,14 @@ import CryptoKit
     func refresh() async throws {
         status = "Refreshing Google Drive backups…"
         stale = true; projectVerification = [:]; checks = checks.filter { $0.value.remoteVerified == nil }
-        let skipped = try await cloud.recover()
+        let skipped: Int
+        do { skipped = try await cloud.recover() }
+        catch {
+            // Only URL failures go through driveUnavailable to calculate another delay.
+            if !(error is URLError) { refreshRetry = nil }
+            throw error
+        }
+        refreshRetry = nil
         // First sign-in loads a new account and resets its state before we mark it fresh.
         try await reload()
         stale = skipped > 0
@@ -158,17 +245,29 @@ import CryptoKit
         status = skipped == 0 ? "Catalog refreshed." : "Skipped \(skipped) invalid or conflicting Drive records."
     }
 
-    func run(_ label: String, keeping result: LocalSave? = nil, operation: @escaping @MainActor () async throws -> Void) {
+    private func driveUnavailable(_ error: Error) {
+        stale = true; checks = [:]; projectVerification = [:]
+        // Project schedules require a fresh catalog even when the interruption
+        // happened during inspection rather than the startup refresh.
+        refreshRetry = retryUploads && !Task.isCancelled && rules.contains { !$0.paused && $0.conditions != nil }
+            ? UploadRetry(error: error, previous: refreshRetry) : nil
+    }
+
+    func run(_ label: String, keeping result: LocalSave? = nil, activity: ProcessInfo.ActivityOptions? = nil,
+             operation: @escaping @MainActor () async throws -> Void) {
         guard job == nil else { return }
         if let result { saved = result }
         else if saved?.needsRepair != true { saved = nil }
         retry = nil; status = label
         job = Task {
+            // The job, not a window, owns App Nap protection. Never hold it between attempts.
+            let token = activity.map { ProcessInfo.processInfo.beginActivity(options: $0, reason: label) }
+            defer { if let token { ProcessInfo.processInfo.endActivity(token) } }
             do {
                 try await operation()
                 if status == label { status = "" }
             } catch {
-                if error is URLError { stale = true; checks = [:]; projectVerification = [:] }
+                if error is URLError { driveUnavailable(error) }
                 status = Task.isCancelled || error is CancellationError ? "Cancelled." : error.localizedDescription
             }
             self.inspectionID = nil
@@ -176,6 +275,7 @@ import CryptoKit
             catch {
                 accountUnavailable = true; signedIn = false; projects = []; projectVerification = [:]
                 catalog = nil; book = nil; checks = [:]; saved = nil; retry = nil; stale = true; status = error.localizedDescription
+                syncWatches()
             }
             job = nil
             pump()
@@ -226,7 +326,7 @@ import CryptoKit
         let entry = Transfer(item, plan: plan)
         if unreadableHistory, catalog?.accountKey == entry.account {
             // Do not replace a damaged journal just to recover a verified local copy.
-            run("Saving without transfer history…") {
+            run("Saving without transfer history…", activity: .userInitiated) {
                 self.active = entry.id; self.plans[entry.id] = plan
                 defer { self.active = nil; self.plans[entry.id] = nil; self.progress = nil }
                 _ = try await self.perform(entry)
@@ -249,13 +349,16 @@ import CryptoKit
     }
 
     func control(_ entry: Transfer, _ state: TransferState) {
-        guard entry.account == book?.account else { return }
+        guard entry.account == book?.account, let current = transfers.first(where: { $0.id == entry.id }),
+              current.state == entry.state || (current.state.active && entry.state.active),
+              current.state != .cancelled, current.state != .complete else { return }
         if entry.id == active {
             stopping = state; job?.cancel(); return
         }
         if state == .paused || state == .cancelled {
             guard let i = transfers.firstIndex(where: { $0.id == entry.id && $0.state != .complete }) else { return }
             book?.jobs[i].state = state
+            book?.jobs[i].networkRetry = nil
             book?.jobs[i].detail = ""
             if state == .cancelled { plans[entry.id] = nil }
             persistOutcome()
@@ -266,6 +369,7 @@ import CryptoKit
             try change { book in
                 guard let i = book.jobs.firstIndex(where: { $0.id == entry.id }), book.jobs[i].state != .complete else { return }
                 book.jobs[i].state = state; book.jobs[i].detail = ""
+                book.jobs[i].networkRetry = nil
             }
             pump()
         } catch { status = error.localizedDescription }
@@ -279,6 +383,10 @@ import CryptoKit
 
     private func dispatchable(_ entry: Transfer) -> Bool {
         guard entry.state == .queued else { return false }
+        if entry.upload && offline { return false }
+        if let retry = entry.networkRetry {
+            guard entry.upload, retry.ready(at: Date(), online: signals.online, enabled: retryUploads) else { return false }
+        }
         guard let id = entry.schedule else { return true }
         guard let rule = rules.first(where: { $0.id == id }), !rule.paused else { return false }
         return waiting(rule) == nil
@@ -293,15 +401,32 @@ import CryptoKit
             }
         } catch { status = error.localizedDescription; return }
         active = entry.id; stopping = nil; samples = TransferSamples()
-        run(entry.upload ? "Checking backup…" : "Preparing local copy…") {
+        run(entry.upload ? "Checking backup…" : "Preparing local copy…",
+            activity: entry.schedule == nil ? .userInitiated : .userInitiatedAllowingIdleSystemSleep) {
             defer { self.active = nil; self.progress = nil; self.plans[entry.id] = nil }
             let version: UUID
             do { version = try await self.perform(entry) }
             catch {
+                if !Task.isCancelled, self.stopping == nil, self.retryUploads, self.historyWarning == nil,
+                   let i = self.transfers.firstIndex(where: { $0.id == entry.id }),
+                   self.book?.jobs[i].deferUpload(after: error) == true {
+                    self.driveUnavailable(error)
+                    self.status = self.transfers[i].detail
+                    self.persistOutcome()
+                    if self.unsavedHistory { TransferAlerts.notify() }
+                    return
+                }
                 let needsReview = !entry.upload || error is GuidedSelection.Changed || error is ProjectArchiveReview.Changed
                 let state: TransferState = Task.isCancelled ? (self.stopping ?? .cancelled) : (needsReview ? .waiting : .failed)
                 if !entry.upload, let plan = self.plans[entry.id], let item = self.item(entry.version) {
                     self.retry = SaveReviewRequest(item, retrying: plan)
+                }
+                if state == .paused {
+                    self.status = self.unsavedHistory
+                        ? "Upload paused because transfer progress could not be saved. Check disk space and permissions before resuming."
+                        : "Upload paused. Resume in Transfers."
+                    self.finish(entry, state: state, detail: self.status, version: nil)
+                    return
                 }
                 let reason = error is URLError ? "Drive unavailable. Check the connection and retry." : error.localizedDescription
                 let detail = state == .queued ? self.status : (state == .failed || state == .waiting ? reason : state.rawValue)
@@ -481,6 +606,7 @@ import CryptoKit
     }
 
     func tick() {
+        syncWatches()
         // Poll active automatic work too. A user pause or cancellation takes priority.
         if let active, stopping == nil, job?.isCancelled == false,
            let id = transfers.first(where: { $0.id == active && $0.state.active })?.schedule,
@@ -490,21 +616,36 @@ import CryptoKit
             job?.cancel()
             return
         }
-        guard job == nil, historyWarning == nil, let book else { return }
+        guard job == nil, historyWarning == nil, !offline, book != nil else { return }
+        if let refreshRetry, refreshRetry.ready(at: Date(), online: signals.online, enabled: retryUploads),
+           rules.contains(where: { !$0.paused && $0.conditions != nil }) {
+            run("Reconnecting to Drive…") { try await self.refresh() }
+            return
+        }
         if transfers.contains(where: { dispatchable($0) }) { pump(); return }
+        let ready = changes.ready(at: Date())
+        if !ready.isEmpty {
+            do {
+                try change { $0.requestChecks(ready) }
+                changes.consume(ready)
+            } catch { status = error.localizedDescription; return }
+        }
         for rule in rules where !rule.paused && (rule.next <= Date() || transfers.contains { $0.schedule == rule.id && $0.state == .queued }) {
             guard let reason = waiting(rule) else { continue }
-            if rule.note == reason && rule.next > Date() { continue }
+            // Keep the check due. Re-evaluate on the next signal or poll without
+            // rewriting the entire transfer journal while conditions are unchanged.
+            if rule.note == reason { continue }
             do {
                 try change { next in
                     guard let i = next.schedules.firstIndex(where: { $0.id == rule.id }) else { return }
                     next.schedules[i].note = reason
-                    next.schedules[i].next = Date().addingTimeInterval(30)
                 }
             } catch { status = error.localizedDescription; return }
         }
-        if let rule = rules.first(where: { $0.due(at: Date(), jobs: transfers) }) {
-            run("Checking scheduled folder…") {
+        if let book, let rule = rules.first(where: { $0.due(at: Date(), jobs: transfers) && waiting($0) == nil }) {
+            // A timed check also covers earlier events. Keep any changes that arrive during the check.
+            changes.consume([rule.id])
+            run("Checking scheduled folder…", activity: .userInitiatedAllowingIdleSystemSleep) {
                 do {
                     let last = book.latest(rule.grant, in: rule.location)?.input
                     let input = try await self.cloud.scheduledInput(rule, account: book.account, previous: last,
@@ -547,6 +688,8 @@ import CryptoKit
                 if remove || !rule.paused {
                     for j in book.jobs.indices where book.jobs[j].schedule == rule.id && book.jobs[j].state != .complete {
                         book.jobs[j].state = .cancelled
+                        book.jobs[j].networkRetry = nil
+                        book.jobs[j].detail = "Schedule paused or stopped."
                     }
                 }
             }

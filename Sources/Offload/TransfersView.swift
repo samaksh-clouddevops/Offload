@@ -40,6 +40,10 @@ struct TransfersView: View {
                 Text("Uploads resume from Drive’s acknowledged offset. Downloads restart after a fresh destination review.")
                     .font(.caption).foregroundStyle(.secondary)
             }.padding(14).guideSurface()
+            if library.offline {
+                Label("Offline · queued uploads and folder checks will wait for a connection.", systemImage: "wifi.slash")
+                    .font(.callout)
+            }
             if !library.status.isEmpty { Text(library.status).foregroundStyle(.secondary) }
             historyControls
             List {
@@ -56,6 +60,10 @@ struct TransfersView: View {
                                          (conditions.waitOnExpensiveNetwork ? "Unmetered network" : "Any network")).font(.caption)
                                 }
                                 Text(rule.paused ? "Paused" : "Every \(rule.minutes) min · Next: \(rule.next.formatted())")
+                                if library.watchChanges && !rule.paused && library.historyWarning == nil {
+                                    Text(library.monitored.contains(rule.id) ? "Watching for changes" : "Timed checks only · watcher not active")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                                 Text(rule.note).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()

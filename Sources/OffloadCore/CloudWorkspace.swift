@@ -198,6 +198,7 @@ public actor CloudWorkspace {
         }
         // A crash can occur after publishing a manifest but before finishing the queue entry.
         let snapshot = try catalog.snapshot()
+        var previousFolder: RecoveryManifest?
         for id in [job.id, previous].compactMap({ $0 }) {
             guard let item = snapshot.versions.first(where: { $0.id == id && $0.series == job.series }) else { continue }
             let manifest = try catalog.manifest(for: item)
@@ -208,6 +209,8 @@ public actor CloudWorkspace {
                 return id
             }
             try require(id != job.id, "An incomplete version already exists. Review a new backup.")
+            // The queue selects the last completed job for this grant and destination.
+            if input.folder && id == previous { previousFolder = manifest }
         }
         if let available = catalog.account.available, job.bytes == 0 {
             try require(input.bytes <= available, "Not enough Google storage. Free space and retry.")
@@ -225,10 +228,11 @@ public actor CloudWorkspace {
             let key = SHA256.hash(data: Data(name.utf8)).map { String(format: "%02x", $0) }.joined()
             destination = try await drive.folder(tag: "media-" + key, name: name, parent: destination)
         }
-        let parent = try await drive.folder(tag:job.id.uuidString,name:url.lastPathComponent,parent:destination)
-        let result = try await engine.archive(url, operation: job.id, parent: parent, manifestParent: manifests,
+        let parent = try await drive.resolveFolder(tag: job.id.uuidString, name: url.lastPathComponent, parent: destination)
+        let result = try await engine.archive(url, operation: job.id, parent: parent.id, manifestParent: manifests,
                                               catalog: catalog.directory, reviewed: input, date: job.created,
-                                              series: job.series, progress: progress)
+                                              series: job.series, parentWasCreated: parent.created,
+                                              previous: previousFolder, progress: progress)
         try catalog.recordProject(job, manifest: result, at: url)
         return result.id
     }

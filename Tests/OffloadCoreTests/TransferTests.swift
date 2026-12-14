@@ -53,9 +53,60 @@ import Testing
     resumed.jobs[0].state = .queued; resumed.pins.remove(version)
     try catalog.persist(resumed)
     #expect(try catalog.loadTransfers().jobs[0].state == .queued)
+    // Only a durable, explicitly recorded network retry may survive relaunch as queued.
+    resumed.jobs[0].state = .running
+    let deferred = resumed.jobs[0].deferUpload(after: URLError(.timedOut))
+    #expect(deferred)
+    try catalog.persist(resumed)
+    var queued = try catalog.loadTransfers()
+    #expect(queued.jobs[0].state == .queued && queued.jobs[0].networkRetry?.attempt == 1)
+    queued.pauseNetworkRetries()
+    #expect(queued.jobs[0].state == .paused && queued.jobs[0].networkRetry == nil)
+    let paused = queued.jobs[0].deferUpload(after: URLError(.timedOut))
+    #expect(!paused)
+    resumed.jobs[0].state = .running
+    try resumed.reconcile()
+    #expect(resumed.jobs[0].state == .paused && resumed.jobs[0].networkRetry == nil)
+    resumed.jobs[1].state = .running
+    let download = resumed.jobs[1].deferUpload(after: URLError(.notConnectedToInternet))
+    #expect(!download)
+    let requested = rule.next.addingTimeInterval(-60)
+    resumed.requestChecks([rule.id], now: requested)
+    #expect(resumed.schedules[0].next == rule.next)
+    resumed.schedules[0].paused = false
+    resumed.requestChecks([rule.id], now: requested)
+    #expect(resumed.schedules[0].next == requested)
+    let enabled = resumed.schedules[0]
+    var scheduled = Transfer(input, account: account.key, series: UUID(), schedule: rule.id)
+    for state in [TransferState.paused, .waiting, .failed, .queued, .running, .verifying] {
+        scheduled.state = state
+        #expect(!enabled.due(at: requested, jobs: [scheduled]))
+    }
+    scheduled.state = .complete
+    #expect(enabled.due(at: requested, jobs: [scheduled]))
     #expect(try other.loadTransfers().jobs.isEmpty)
     #expect(throws: ArchiveFailure.self) { try other.persist(resumed) }
     #expect(try Data(contentsOf: source.appendingPathComponent("track")) == Data([1, 2, 3]))
+}
+
+@Test func unavailableWatchLeavesTheTimedScheduleIntact() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: root) }
+    let folder = root.appendingPathComponent("enrolled")
+    try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+    try Data([1]).write(to: folder.appendingPathComponent("track"))
+    let input = try BackupInput(grant: BackupGrant(folder), members: ArchiveEngine.localInventory(folder))
+    let rule = try BackupSchedule(input, minutes: 15)
+    try fm.moveItem(at: folder, to: root.appendingPathComponent("moved"))
+    let watcher = ScheduleWatcher()
+    let started = await watcher.update([rule], revision: 1, restart: false) { _ in
+        Issue.record("An unavailable source must not deliver events.")
+    }
+    #expect(started.isEmpty)
+    #expect(rule.due(at: rule.next, jobs: []))
+    #expect(throws: (any Error).self) { try rule.grant.resolve() }
 }
 
 @Test func guidedApprovalStaysWithItsSourceAfterJournalReload() throws {
@@ -85,6 +136,10 @@ import Testing
     try #require(jobs.count == 3)
     for job in jobs.prefix(2) {
         let receipt = try #require(job.approval)
+        var guided = job
+        guided.state = .running
+        let deferred = guided.deferUpload(after: URLError(.networkConnectionLost))
+        #expect(!deferred && guided.networkRetry == nil)
         #expect(job.location == .music)
         #expect(receipt.plan == plan && receipt.source == job.input?.id)
         #expect(receipt.evidence == group.evidence[job.target])

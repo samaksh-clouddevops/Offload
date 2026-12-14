@@ -40,6 +40,7 @@ public struct Transfer: Codable, Identifiable, Sendable {
     public var bytes: Int64 = 0
     public var detail = ""
     public var verified: Date?
+    public var networkRetry: UploadRetry?
     // Optional for journals created before repair tracking was added.
     public var pendingRepair: Bool?
     public private(set) var approval: GuidedApproval?
@@ -85,6 +86,15 @@ public struct Transfer: Codable, Identifiable, Sendable {
         guard state.active else { return }
         state = update.state; bytes = min(total, max(0, update.bytes)); detail = update.detail
     }
+
+    public mutating func deferUpload(after error: Error, now: Date = Date()) -> Bool {
+        guard upload, state.active, approval == nil, projectApprovals == nil,
+              let retry = UploadRetry(error: error, previous: networkRetry, now: now) else { return false }
+        networkRetry = retry
+        state = .queued
+        detail = "Network interrupted. Retry \(retry.attempt) of 3 when online, no earlier than \(retry.earliest.formatted())."
+        return true
+    }
 }
 
 // Account-scoped, local only. Network session URLs remain in Keychain.
@@ -105,6 +115,7 @@ public struct TransferBook: Codable, Sendable {
                 // An active record may be the last successful write before a failed pause/cancel.
                 if jobs[i].state.active {
                     jobs[i].state = .paused
+                    jobs[i].networkRetry = nil
                     jobs[i].detail = "Interrupted. Resume to recheck source and Drive receipts."
                 }
             } else {
@@ -114,12 +125,29 @@ public struct TransferBook: Codable, Sendable {
         }
     }
 
+    public mutating func pauseNetworkRetries() {
+        for i in jobs.indices where jobs[i].state == .queued && jobs[i].networkRetry != nil {
+            jobs[i].networkRetry = nil
+            jobs[i].state = .paused
+            jobs[i].detail = "Automatic retry off. Resume to recheck source and Drive receipts."
+        }
+    }
+
+    /// A request advances the next inspection, never the upload itself.
+    public mutating func requestChecks(_ ids: Set<UUID>, now: Date = Date()) {
+        for i in schedules.indices where ids.contains(schedules[i].id) && !schedules[i].paused {
+            schedules[i].next = min(schedules[i].next, now)
+            schedules[i].note = "Check requested"
+        }
+    }
+
     // Commit the actual outcome in memory even when the journal is temporarily unwritable.
     public mutating func finish(_ id: UUID, state: TransferState, detail: String, version: UUID?,
                                 needsRepair: Bool = false, now: Date = Date()) {
         guard let i = jobs.firstIndex(where: { $0.id == id }) else { return }
         jobs[i].state = state
         jobs[i].detail = detail
+        if state != .queued { jobs[i].networkRetry = nil }
         guard let version, state == .complete else { return }
         jobs[i].version = version
         jobs[i].bytes = jobs[i].total

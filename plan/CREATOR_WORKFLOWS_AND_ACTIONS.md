@@ -15,6 +15,24 @@ Offload should identify a useful next action and let the user start it directly.
 - Profile restore and archive with representative large media files and multi-file projects. Find avoidable waits in request scheduling, chunking, disk staging, checksum reads and serial UI work. Keep bounded concurrency and full checksum verification; do not trade integrity for speed.
 - Set performance targets only after capturing a reproducible baseline on the reference Mac. Report cold/warm runs, file count, bytes, network and storage, median and p95. Cancellation and the UI must remain responsive during large transfers.
 
+#### Upload efficiency: local checks, not a live Drive benchmark
+
+For a new one-chunk file in a just-created operation folder, the scripted Drive path needs two requests (create session, upload) instead of four. This excludes account, folder and manifest work. The folder shortcut lasts one invocation only. Existing folders and the shared manifest folder still check for completed files. Only a complete, non-trashed final upload response can supply size and SHA-256 directly. Reused files, completed probes and incomplete receipts require a fresh metadata read; missing server checksums still require download verification.
+
+`UploadChunks` starts at 8 MiB and doubles after full acknowledgements under 0.8 s, capped at 32 MiB. Above 3 s, larger chunks shrink toward 8 MiB. Failed data requests can halve the limit down to 1 MiB; probe before replay. One data request at a time. Run `swift test --filter 'upload|resumesPersistedDriveSession'` on macOS.
+
+Model: send 1 GiB, repeatedly taking the policy's next length and feeding back `0.080 s + chunk MiB / link MiB per second`. No disk time, throttling, retries, setup or verification. Fixed 8 MiB uses 128 PUTs. The policy produced 128 at 1 and 5 MiB/s, 65 at 12 MiB/s and 34 at 25, 50 and 100 MiB/s. This measures request count, not achieved throughput.
+
+Reference Mac follow-up: compare release builds with and without the upload changes, keeping the power-monitor build fix in both. Use approved disposable Drive data: a 1 GiB clip, a project of 1000 small files, and separately queued media. Use new operations for fresh runs; separately interrupt, resume, and verify the restored tree. Record inspection, folder setup, byte transfer and final verification times separately, plus request counts, retries, peak memory and pause/cancel latency. Do not log session URLs, headers or user paths. Profile repeated inventory hashing and per-job folder lookups before changing source checks or increasing concurrency.
+
+#### Incremental transfer for changed folders
+
+Keep full, independent versions. For a newly created version folder only, use the previous same-account, same-grant, same-destination series as a hint. Match nonempty files by relative path, size and SHA-256, not inventory position or modification time. Check Drive ownership, old parent, original operation key, size, checksum and Trash status before requesting a server-side copy with the new operation key. Require an independent ID in the new folder and verify the result. Do not count copied bytes as upload throughput.
+
+Missing or mismatched sources fall back to the reviewed local file. Ambiguous copy failures stop the attempt; a subsequent attempt in an existing folder uses normal key lookup and resumable uploads rather than repeating a copy. This optimizes bandwidth, not quota. It does not skip the final local inventory or change the manifest format.
+
+On macOS run `swift test --filter 'folderCop|unchangedBackup|failedArchive|upload'`. For a live check, change one small file in a disposable folder with a large unchanged clip. Compare bytes sent with the first backup, check that the two Drive file IDs differ, then restore both versions to fresh folders and compare the expected contents. Repeat with a network interruption after requesting a copy. Never log account details or file IDs.
+
 ### B · Queue and batch Music Project backup
 
 - Let users queue more than one project while another project is transferring. Persist each project's account, source grant, reviewed inventory, destination, manifest/version and queue state. A later job must not inherit another project's selection or approval.

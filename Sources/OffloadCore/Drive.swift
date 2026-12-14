@@ -31,6 +31,13 @@ private struct DriveItem: Decodable {
     let size: String?
     let sha256Checksum: String?
     let trashed: Bool?
+    let ownedByMe: Bool?
+    let parents: [String]?
+    let appProperties: [String: String]?
+
+    func matches(parent: String, key: String) -> Bool {
+        ownedByMe == true && trashed == false && parents == [parent] && appProperties?["offloadKey"] == key
+    }
 }
 private struct DriveList: Decodable { let files: [DriveItem]; let nextPageToken: String? }
 
@@ -103,9 +110,12 @@ actor Drive: RecoverySource {
         return result
     }
     func folder(tag: String, name: String, parent: String?) async throws -> String {
+        try await resolveFolder(tag: tag, name: name, parent: parent).id
+    }
+    func resolveFolder(tag: String, name: String, parent: String?) async throws -> (id: String, created: Bool) {
         let filter = "'me' in owners and mimeType='application/vnd.google-apps.folder' and appProperties has { key='offloadRole' and value='\(tag)' }"
         let ids = try await list(query:filter+(parent.map { " and '\($0)' in parents" } ?? ""))
-        if let first = ids.first { return first }
+        if let first = ids.first { return (first, false) }
         var body: [String:Any] = ["name":name,"mimeType":"application/vnd.google-apps.folder","appProperties":["offloadRole":tag]]
         if let parent { body["parents"] = [parent] }
         var req = URLRequest(url:URL(string:api)!)
@@ -113,7 +123,7 @@ actor Drive: RecoverySource {
         req.setValue("application/json",forHTTPHeaderField:"Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject:body)
         let (data,_) = try await send(req)
-        return try JSONDecoder().decode(DriveItem.self,from:data).id
+        return (try JSONDecoder().decode(DriveItem.self,from:data).id, true)
     }
     private func send(_ request: URLRequest, allow: [Int] = []) async throws -> (Data,HTTPURLResponse) {
         // Only replay reads here. The resumable PUT loop probes Drive before replaying any bytes.
@@ -204,6 +214,42 @@ actor Drive: RecoverySource {
         guard response.statusCode == 200 else { throw OrganizationPlan.Problem.stale }
     }
 
+    /// Called only for a fresh operation folder. Never replay a copy POST after
+    /// an ambiguous failure: the next invocation searches by the new member key.
+    func copyMember(_ source: FolderCopySource, name: String, key: String, parent: String) async throws -> UploadReceipt? {
+        try Task.checkCancellation()
+        guard let account = uploadAccount else { throw ArchiveFailure.reason("Verify the Drive account before copying.") }
+        _ = try itemURL(parent)
+        try require(parent != source.parent && source.key != key, "Choose a new backup version.")
+        let url = try itemURL(source.id)
+        let fields = [URLQueryItem(name: "fields", value: "id,size,sha256Checksum,trashed,ownedByMe,parents,appProperties")]
+        let lookup = URLRequest(url: url.appending(queryItems: fields), cachePolicy: .reloadIgnoringLocalCacheData)
+        let (data, response) = try await send(lookup, allow: [404])
+        guard response.statusCode != 404 else { return nil }
+        let original = try JSONDecoder().decode(DriveItem.self, from: data)
+        guard original.id == source.id, original.matches(parent: source.parent, key: source.key),
+              original.size.flatMap(Int64.init) == source.size,
+              original.sha256Checksum?.lowercased() == source.digest else { return nil }
+
+        var request = URLRequest(url: url.appendingPathComponent("copy").appending(queryItems: fields))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let tag = response.value(forHTTPHeaderField: "ETag"), tag.hasPrefix("\""), tag.hasSuffix("\"") {
+            request.setValue(tag, forHTTPHeaderField: "If-Match")
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["name": name, "parents": [parent],
+                                                                       "appProperties": ["offloadKey": key]])
+        try Task.checkCancellation()
+        try require(uploadAccount?.key == account.key, "Google account changed.")
+        let (result, status) = try await send(request, allow: [404, 412])
+        guard status.statusCode != 404 && status.statusCode != 412 else { return nil }
+        let copy = try JSONDecoder().decode(DriveItem.self, from: result)
+        _ = try itemURL(copy.id)
+        try require(copy.id != source.id && copy.matches(parent: parent, key: key), "Drive returned an unexpected backup copy.")
+        let metadata = copy.size.flatMap(Int64.init).map { RemoteMetadata(size: $0, sha256: copy.sha256Checksum) }
+        return UploadReceipt(id: copy.id, metadata: metadata)
+    }
+
     func metadata(_ id: String) async throws -> RemoteMetadata {
         let url = try itemURL(id).appending(queryItems:[URLQueryItem(name:"fields",value:"id,size,sha256Checksum,trashed")])
         let (data,response) = try await send(URLRequest(url:url, cachePolicy: .reloadIgnoringLocalCacheData), allow: [404])
@@ -239,30 +285,39 @@ actor Drive: RecoverySource {
         throw URLError(.userAuthenticationRequired)
     }
     func upload(_ url: URL,name: String,key: String,parent: String) async throws -> String {
-        try await upload(url, name: name, key: key, parent: parent, acknowledged: { _ in })
-    }
-    func upload(_ url: URL, name: String, key: String, parent: String,
-                acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String {
-        try await upload(url, name: name, key: key, parent: parent, resuming: acknowledged, acknowledged: acknowledged)
+        try await upload(url, name: name, key: key, parent: parent, resuming: { _ in }, acknowledged: { _ in })
     }
     func upload(_ url: URL, name: String, key: String, parent: String,
                 resuming: @escaping @Sendable (Int64) -> Void,
                 acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String {
+        try await uploadReceipt(url, name: name, key: key, parent: parent, parentWasCreated: false,
+                                resuming: resuming, acknowledged: acknowledged).id
+    }
+    func uploadReceipt(_ url: URL, name: String, key: String, parent: String, parentWasCreated: Bool,
+                       resuming: @escaping @Sendable (Int64) -> Void,
+                       acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> UploadReceipt {
+        try Task.checkCancellation()
         guard let account = uploadAccount else { throw ArchiveFailure.reason("Verify the Drive account before uploading.") }
         _ = try itemURL(parent)
-        let existing = try await list(query:"'me' in owners and '\(parent)' in parents and appProperties has { key='offloadKey' and value='\(key)' }")
-        if let id = existing.first { return id }
+        // A folder created by this invocation cannot contain a previous attempt. Never
+        // persist this shortcut: retries must rediscover completed files and sessions.
+        if !parentWasCreated {
+            let existing = try await list(query:"'me' in owners and '\(parent)' in parents and appProperties has { key='offloadKey' and value='\(key)' }")
+            if let id = existing.first { return UploadReceipt(id: id, metadata: nil) }
+        }
         let slot = "session-\(account.key)-\(parent)-\(key)"
         guard let size = try url.resourceValues(forKeys:[.fileSizeKey]).fileSize else { throw CocoaError(.fileReadUnknown) }
-        var session = try loadSession(slot).flatMap { String(data:$0,encoding:.utf8) }.flatMap(URL.init(string:))
+        let saved = parentWasCreated ? nil : try loadSession(slot)
+        var session = saved.flatMap { String(data:$0,encoding:.utf8) }.flatMap(URL.init(string:))
         var probe = session != nil
         let file = try FileHandle(forReadingFrom:url)
         defer { try? file.close() }
-        var offset = 0, retries = 0
+        var offset = 0, readOffset = 0, retries = 0
+        var chunks = UploadChunks()
         while true {
             try Task.checkCancellation()
             if session == nil {
-                var req = URLRequest(url:URL(string:"https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id")!)
+                var req = URLRequest(url:URL(string:"https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,size,sha256Checksum,trashed")!)
                 req.httpMethod = "POST"
                 req.setValue("application/json",forHTTPHeaderField:"Content-Type")
                 req.setValue(String(size),forHTTPHeaderField:"X-Upload-Content-Length")
@@ -277,38 +332,54 @@ actor Drive: RecoverySource {
             var req = URLRequest(url:session!)
             req.httpMethod = "PUT"
             req.setValue("application/octet-stream",forHTTPHeaderField:"Content-Type")
+            let length = probe ? 0 : chunks.length(remaining: size - offset)
             if probe {
                 req.setValue("bytes */\(size)",forHTTPHeaderField:"Content-Range")
                 req.httpBody = Data()
             } else if size == 0 {
                 req.httpBody = Data()
             } else {
-                try file.seek(toOffset:UInt64(offset))
-                let length = min(8*1024*1024,size-offset)
+                if readOffset != offset { try file.seek(toOffset: UInt64(offset)) }
                 guard length > 0, let chunk = try file.read(upToCount:length), chunk.count == length else { throw ArchiveFailure.reason("Source changed while reading a chunk.") }
+                readOffset = offset + length
                 req.httpBody = chunk
                 req.setValue("bytes \(offset)-\(offset+length-1)/\(size)",forHTTPHeaderField:"Content-Range")
             }
             do {
+                try Task.checkCancellation()
+                let start = ProcessInfo.processInfo.systemUptime
                 let (data,http) = try await send(req,allow:[308,404,410,429,500,502,503,504])
                 switch http.statusCode {
                 case 200,201:
                     let item = try JSONDecoder().decode(DriveItem.self,from:data)
+                    _ = try itemURL(item.id)
                     try clearSession(slot)
-                    return item.id
+                    try require(item.trashed != true, "Uploaded Drive file is in the Trash.")
+                    // A probe can return an old completion. In that case, or for an
+                    // incomplete response, fetch current metadata before verification.
+                    if !probe, item.trashed == false, let count = item.size.flatMap(Int64.init),
+                       let digest = item.sha256Checksum {
+                        return UploadReceipt(id: item.id, metadata: RemoteMetadata(size: count, sha256: digest))
+                    }
+                    return UploadReceipt(id: item.id, metadata: nil)
                 case 404,410:
                     try clearSession(slot)
                     throw ArchiveFailure.reason("Upload session expired. Retry to start a fresh session.")
                 case 308:
                     let range = http.value(forHTTPHeaderField:"Range")
                     let end = range?.split(separator:"-").last.flatMap { Int($0) } ?? -1
-                    try require(end >= -1 && end < size && (probe || end+1 > offset),"Drive acknowledged an invalid byte range.")
+                    try require(end >= -1 && end < size && (probe || (end + 1 > offset && end + 1 <= readOffset)),
+                                "Drive acknowledged an invalid byte range.")
+                    if !probe {
+                        chunks.acknowledge(bytes: end + 1 - offset, seconds: ProcessInfo.processInfo.systemUptime - start)
+                    }
                     offset = end+1
                     if probe { resuming(Int64(offset)) } else { acknowledged(Int64(offset)) }
                     probe = false
                 default: throw URLError(.networkConnectionLost)
                 }
             } catch let error as URLError where retries < 4 && error.code != .cancelled {
+                if !probe { chunks.backOff() }
                 retries += 1; probe = true
                 try await Task.sleep(for:.seconds(1 << retries))
             }

@@ -3,7 +3,21 @@ import QuickLook
 import OffloadCore
 
 func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount:n,countStyle:.file) }
+
+@MainActor final class BackupAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        CloudLibrary.shared.open()
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(woke),
+            name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    @objc private func woke(_ notification: Notification) { CloudLibrary.shared.didWake() }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+}
+
 struct OffloadApp: App {
+    @NSApplicationDelegateAdaptor(BackupAppDelegate.self) private var delegate
     @AppStorage("menuBar") private var menuBar = false
     var body: some Scene {
         WindowGroup("Offload", id: "workspace", for: String.self) { initial in
@@ -163,7 +177,7 @@ struct Workspace: View {
             upload = nil; invalidateHistory()
         }
         .focusedSceneValue(\.workspaceActions, sceneActions)
-        .onAppear { library.open() }.toolbar { workspaceToolbar }
+        .toolbar { workspaceToolbar }
     }
 
     private var sceneActions: WorkspaceActions {

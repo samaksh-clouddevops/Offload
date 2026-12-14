@@ -69,6 +69,8 @@ Choose **Save to Google Drive…** in Backups, or select files in Storage Explor
 
 The app checks SHA-256 and remote size and re-reads the source inventory before publishing a manifest. A matching known version can skip a new upload only after verifying its Drive manifest and all members. A changed source requires a new review; a changed folder is backed up as a complete independent version, not a block-level delta. New manifests under `Offload/_Recovery_Manifests_` carry relative member names and a version group ID, not your absolute local path. Older manifests may contain original paths. Local catalog and transfer records live under Application Support/Offload/Recovery.
 
+For a new folder version, Offload can ask Drive to copy unchanged files from the previous version instead of sending their bytes from your Mac again. It checks the relative path, size, checksum and Drive ownership, then verifies each new copy. Missing or changed originals fall back to local upload. **This saves upload bandwidth, not Drive space.** Each version still has its own files, and progress shows the full logical size, including files copied within Drive.
+
 Offload refreshes the catalog after sign-in and at launch with a saved login. Use **Refresh Catalog** to retry. Each entry shows the backup date, type, logical size and file count. The last complete refresh describes the catalog, not whether every file is still available. If refresh fails, cached records remain visible for the identified account. Disconnect hides them across windows.
 
 **Version → Check Contents** checks local availability and remote evidence. **Version History** filters by version group, not filename. Legacy versions without a group remain separate. **Keep on This Mac** pins a version and checks its known location periodically. Use **Save Locally** to recover a missing copy; unpinning only removes the preference. Pinning never authorizes a download or replacement. Status reflects the last check and scan, not a live filesystem watch.
@@ -79,7 +81,21 @@ Offload refreshes the catalog after sign-in and at launch with a saved login. Us
 - If history is unreadable, **Save Locally** remains available without transfer tracking. Automatic work stops and Smart Storage hides backup estimates. Try **Retry Reading** first. **Recover History…** preserves the unreadable journal in the account’s Recovery folder before starting fresh. Old pins, schedules, transfer records and source associations are not imported into the new journal.
 - **Compact History…** removes cancelled transfers, completed exports and redundant completed records. It keeps pending repairs and version associations. It does not remove local files or Drive backups.
 
-**Backups → Automatically Back Up…** is off by default. Enroll one folder at a time and choose 15 minutes, hourly or daily. Offload must be running. Due checks run on startup and during use. Two inventories five seconds apart must agree before changed content queues. Unchanged scheduled folders are skipped locally, not reverified remotely; use **Check Contents** to audit Drive. Staging, app data and overlaps with locally recorded exports or restores block a run rather than silently omitting files. Keep output folders separate. Pause or stop in Transfers. A failed scheduled transfer requires retry or cancellation before the next scheduled upload. Missing sources do not remove historical versions.
+### Background backups
+
+**Backups → Automatically Back Up…** is off by default. Enroll a folder and choose 15 minutes, hourly or daily. Offload checks due folders at launch, on wake and while running. Closing all windows keeps backups running. **Quit** stops checks and transfers. This is one-way backup to Drive, not two-way sync.
+
+Offload asks macOS not to put active transfers or scheduled folder checks into App Nap. Manual uploads and downloads also request that the Mac stay awake while transferring, but the display can turn off. Scheduled work allows idle sleep. Closing the lid or putting the Mac to sleep can still interrupt a transfer. If **Transfers** shows **Paused**, check the reason before resuming.
+
+In **Settings → Background Backups**, opt in separately to:
+
+- **Open Offload at login** — requires the packaged Mac app. macOS may ask for approval in Login Items.
+- **Check scheduled folders when files change** — after 30 seconds without changes, the next poll requests the usual checks for that folder. Timed checks continue if monitoring is unavailable. See **Transfers** for each folder’s status.
+- **Retry uploads after network interruptions** — after a temporary network error, eligible uploads can retry while online, with minimum waits of 30 seconds, 2 minutes and 10 minutes. Turning this off pauses pending retries. Manual pauses, interrupted active jobs, guided approvals and downloads still require review.
+
+Enable **Settings → General → Show Offload in the menu bar** to see progress, pause or resume an upload, or choose **Check Scheduled Folders Now**.
+
+Two inventories five seconds apart must agree before changed content queues. Unchanged scheduled folders are skipped locally, not reverified remotely; use **Check Contents** to audit Drive. Staging, app data and overlaps with locally recorded exports or restores block a run rather than silently omitting files. Keep output folders separate. Pause or stop in Transfers. A failed scheduled transfer requires retry or cancellation before the next scheduled upload. Missing sources do not remove historical versions.
 
 In **Transfers → Review Exclusions…**, check which saved copies or exports overlap a scheduled folder. Exclusions apply across accounts on this Mac. Move the output outside the scheduled folder before using **Forget Missing Path**. Offload will not forget an existing file or a path it cannot check. Cancelled downloads release their temporary reservations.
 

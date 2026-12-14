@@ -11,14 +11,23 @@ actor MemoryDrive: RecoverySource {
     var competingTarget: URL?
     var interrupt = false
     private(set) var downloads = 0
+    private(set) var copiedKeys = [String]()
+    private(set) var uploadedKeys = [String]()
     func race(_ target: URL) { competingTarget = target }
     func interruptDownload() { interrupt = true }
     func fail(_ url: URL?) { mutate = url }
     func damage() { corrupt = true }
     func lose(_ id: String) { files[id] = nil }
     func deny() { refuse = true }
+    func copyMember(_ source: FolderCopySource, name: String, key: String, parent: String) async throws -> UploadReceipt? {
+        guard let data = files[source.id] else { return nil }
+        copiedKeys.append(key)
+        files[key] = data
+        return UploadReceipt(id: key, metadata: nil)
+    }
     func upload(_ url: URL,name: String,key: String,parent: String) throws -> String {
         if refuse { throw URLError(.userAuthenticationRequired) }
+        uploadedKeys.append(key)
         files[key] = try Data(contentsOf:url)
         if let mutate { try Data("changed".utf8).write(to:mutate); self.mutate = nil }
         return key
@@ -48,6 +57,63 @@ private func directory() throws -> URL {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at:url,withIntermediateDirectories:false)
     return url
+}
+
+@Test func folderCopyCreatesIndependentVerifiedVersionAndOnlyUploadsChanges() async throws {
+    let root = try directory(), catalog = try directory(), out = try directory()
+    defer { for url in [root, catalog, out] { try? FileManager.default.removeItem(at: url) } }
+    let drive = MemoryDrive(), engine = ArchiveEngine(service: drive), series = UUID()
+    let track = root.appendingPathComponent("track"), mix = root.appendingPathComponent("mix")
+    try Data([1, 2, 3]).write(to: track)
+    try Data([4]).write(to: mix)
+    let old = try await engine.archive(root, operation: UUID(), parent: "old", manifestParent: "m", catalog: catalog, series: series)
+    try Data([5]).write(to: mix)
+    try Data([6]).write(to: root.appendingPathComponent("added"))
+    let (events, sink) = AsyncStream<TransferUpdate>.makeStream()
+    let next = try await engine.archive(root, operation: UUID(), parent: "new", manifestParent: "m", catalog: catalog,
+        series: series, parentWasCreated: true, previous: old) { sink.yield($0) }
+    sink.finish()
+    var running = [String]()
+    for await event in events where event.state == .running { running.append(event.detail) }
+    #expect(running == ["added", "mix"])
+    let original = try #require(old.members.first { $0.path == ["track"] }?.remote)
+    let copied = try #require(next.members.first { $0.path == ["track"] }?.remote)
+    #expect(original != copied)
+    #expect(await drive.copiedKeys == [copied])
+    let uploaded = await drive.uploadedKeys.filter { $0.hasPrefix(next.id.uuidString) }
+    #expect(uploaded.count == 2 && !uploaded.contains(copied))
+    await drive.lose(original)
+    let restored = try await engine.restore(next, into: out)
+    #expect(try Data(contentsOf: restored.appendingPathComponent("track")) == Data([1, 2, 3]))
+    #expect(try Data(contentsOf: restored.appendingPathComponent("mix")) == Data([5]))
+    #expect(try Data(contentsOf: restored.appendingPathComponent("added")) == Data([6]))
+}
+
+@Test(arguments: ["missing", "retry", "corrupt"])
+func folderCopyFallsBackBeforeCopyButNeverPublishesBadBytes(scenario: String) async throws {
+    let root = try directory(), catalog = try directory()
+    defer { for url in [root, catalog] { try? FileManager.default.removeItem(at: url) } }
+    let drive = MemoryDrive(), engine = ArchiveEngine(service: drive), series = UUID(), operation = UUID()
+    try Data([1]).write(to: root.appendingPathComponent("track"))
+    let old = try await engine.archive(root, operation: UUID(), parent: "old", manifestParent: "m", catalog: catalog, series: series)
+    let original = try #require(old.members.last?.remote)
+    if scenario == "missing" { await drive.lose(original) }
+    if scenario == "corrupt" {
+        await drive.damage()
+        await #expect(throws: ArchiveFailure.self) {
+            try await engine.archive(root, operation: operation, parent: "new", manifestParent: "m", catalog: catalog,
+                                     series: series, parentWasCreated: true, previous: old)
+        }
+        #expect(await drive.copiedKeys.count == 1)
+        #expect(await !drive.uploadedKeys.contains { $0.contains(operation.uuidString) })
+        #expect(!FileManager.default.fileExists(atPath: catalog.appendingPathComponent("\(operation).json").path))
+    } else {
+        let next = try await engine.archive(root, operation: operation, parent: "new", manifestParent: "m", catalog: catalog,
+                                            series: series, parentWasCreated: scenario != "retry", previous: old)
+        let id = try #require(next.members.last?.remote)
+        #expect(await drive.copiedKeys.isEmpty)
+        #expect(await drive.uploadedKeys.contains(id))
+    }
 }
 
 @Test func unchangedBackupRequiresCompleteDriveVersionAndOldVersionsRestore() async throws {

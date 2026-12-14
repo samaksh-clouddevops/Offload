@@ -119,7 +119,7 @@ struct BackupReview: View {
             Text("Scan root: \(scope.path). Only the projects listed below are enrolled, not sibling folders.")
             Toggle("Wait for external power", isOn: $externalPower).disabled(finalReview)
             Toggle("Wait for an unmetered network", isOn: $unmetered).disabled(finalReview)
-            Text("Offload checks while running. Login is managed separately in macOS; enabling a schedule won’t change it.")
+            Text("Offload checks while running. Open at Login is separate in Offload Settings; enabling a schedule won’t change it.")
             if !finalReview {
                 Button("Open Login Items Settings…") { SMAppService.openSystemSettingsLoginItems() }
             }

@@ -25,25 +25,29 @@ func checksum(_ url: URL, onChunk: (Int) -> Void = { _ in }) throws -> String {
     return hash.finalize().map { String(format:"%02x",$0) }.joined()
 }
 
+struct UploadReceipt: Sendable {
+    let id: String
+    let metadata: RemoteMetadata?
+}
+
 protocol ArchiveService: Sendable {
-    func upload(_ url: URL, name: String, key: String, parent: String,
-                resuming: @escaping @Sendable (Int64) -> Void,
-                acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String
+    func copyMember(_ source: FolderCopySource, name: String, key: String, parent: String) async throws -> UploadReceipt?
+    func uploadReceipt(_ url: URL, name: String, key: String, parent: String, parentWasCreated: Bool,
+                       resuming: @escaping @Sendable (Int64) -> Void,
+                       acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> UploadReceipt
     func upload(_ url: URL, name: String, key: String, parent: String) async throws -> String
-    func upload(_ url: URL, name: String, key: String, parent: String,
-                acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String
     func metadata(_ id: String) async throws -> RemoteMetadata
     func download(_ id: String, to: URL, progress: @escaping @Sendable (Int64) -> Void) async throws
 }
 extension ArchiveService {
-    func upload(_ url: URL, name: String, key: String, parent: String,
-                resuming: @escaping @Sendable (Int64) -> Void,
-                acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String {
-        try await upload(url, name: name, key: key, parent: parent, acknowledged: acknowledged)
+    func copyMember(_ source: FolderCopySource, name: String, key: String, parent: String) async throws -> UploadReceipt? {
+        nil // A service without server-side copying uses the normal upload path.
     }
-    func upload(_ url: URL, name: String, key: String, parent: String,
-                acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> String {
-        try await upload(url, name: name, key: key, parent: parent)
+    func uploadReceipt(_ url: URL, name: String, key: String, parent: String, parentWasCreated: Bool,
+                       resuming: @escaping @Sendable (Int64) -> Void,
+                       acknowledged: @escaping @Sendable (Int64) -> Void) async throws -> UploadReceipt {
+        let id = try await upload(url, name: name, key: key, parent: parent)
+        return UploadReceipt(id: id, metadata: nil)
     }
     func download(_ id: String, to url: URL) async throws {
         try await download(id, to: url, progress: { _ in })
@@ -196,8 +200,11 @@ struct ArchiveEngine {
         report(root, force: true)
         return result
     }
-    func verify(_ id: String, size: Int64, digest: String) async throws {
-        let metadata = try await service.metadata(id)
+    func verify(_ id: String, size: Int64, digest: String, uploaded: RemoteMetadata? = nil) async throws {
+        try Task.checkCancellation()
+        let metadata: RemoteMetadata
+        if let uploaded { metadata = uploaded }
+        else { metadata = try await service.metadata(id) }
         try require(metadata.size == size,"Drive size mismatch.")
         if let server = metadata.sha256 { try require(server.lowercased() == digest,"Drive checksum mismatch."); return }
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -207,26 +214,45 @@ struct ArchiveEngine {
     }
     func archive(_ root: URL, operation: UUID, parent: String, manifestParent: String, catalog: URL,
                  reviewed: BackupInput? = nil, date: Date = Date(), series: UUID? = nil,
+                 parentWasCreated: Bool = false, previous: RecoveryManifest? = nil,
                  progress: @escaping @Sendable (TransferUpdate) -> Void = { _ in }) async throws -> RecoveryManifest {
         let initial = try inventory(root)
         if let reviewed { try reviewed.validate(initial) }
+        // On a retry the existing-key and saved-session lookup must take precedence.
+        let copies = try FolderCopies(previous: parentWasCreated ? previous : nil, name: root.lastPathComponent,
+                                      series: series, operation: operation, parent: parent)
         var receipts = initial
         var completed: Int64 = 0
         for (i,m) in initial.enumerated() {
             try Task.checkCancellation()
             guard let digest = m.digest else { continue }
             let url = m.path.reduce(root) { $0.appendingPathComponent($1) }
+            let key = FolderCopySource.memberKey(operation, index: i, digest: digest)
+            if let source = copies.source(for: m) {
+                progress(TransferUpdate(.verifying, completed, "Copying in Drive · \(url.lastPathComponent)"))
+                if let copy = try await service.copyMember(source, name: url.lastPathComponent, key: key, parent: parent) {
+                    try require(!copy.id.isEmpty && copy.id != source.id, "Drive did not create an independent copy.")
+                    try await verify(copy.id, size: m.size, digest: digest, uploaded: copy.metadata)
+                    receipts[i].remote = copy.id
+                    completed += m.size
+                    // Count logical progress, never a Drive-side copy as network throughput.
+                    progress(TransferUpdate(.verifying, completed, "Copied in Drive · \(url.lastPathComponent)"))
+                    continue
+                }
+                try Task.checkCancellation()
+            }
             let offset = completed
             progress(TransferUpdate(.running, completed, url.lastPathComponent))
-            let id = try await service.upload(url,name:url.lastPathComponent,key:"\(operation)-\(i)-\(digest)",parent:parent, resuming: { bytes in
+            let receipt = try await service.uploadReceipt(url, name: url.lastPathComponent,
+                key: key, parent: parent, parentWasCreated: parentWasCreated, resuming: { bytes in
                 progress(TransferUpdate(.running, offset + min(m.size, max(0, bytes)), url.lastPathComponent, resetRate: true))
             }) { bytes in
                 progress(TransferUpdate(.running, offset + min(m.size, max(0, bytes)), url.lastPathComponent))
             }
             completed += m.size
             progress(TransferUpdate(.verifying, completed, url.lastPathComponent))
-            try await verify(id,size:m.size,digest:digest)
-            receipts[i].remote = id
+            try await verify(receipt.id, size: m.size, digest: digest, uploaded: receipt.metadata)
+            receipts[i].remote = receipt.id
         }
         try require(try inventory(root) == initial,"The source changed during archival. Start a new version.")
         let manifest = RecoveryManifest(id:operation,name:root.lastPathComponent,version:1,original:"",parent:parent,archived:date,members:receipts,series:series)
@@ -238,15 +264,17 @@ struct ArchiveEngine {
         let data = try encoder.encode(manifest)
         try require(data.count <= 64*1024*1024, "This backup is too large for a recovery record. Select smaller folders.")
         try data.write(to:temp,options:.atomic)
-        let digest = try checksum(temp)
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         try Task.checkCancellation()
-        let id = try await service.upload(temp,name:"\(operation).json",key:"manifest-\(operation)-\(digest)",parent:manifestParent)
-        try await verify(id,size:Int64(data.count),digest:digest)
+        // The shared recovery folder can already contain this operation after a crash.
+        let receipt = try await service.uploadReceipt(temp, name: "\(operation).json", key: "manifest-\(operation)-\(digest)",
+            parent: manifestParent, parentWasCreated: false, resuming: { _ in }, acknowledged: { _ in })
+        try await verify(receipt.id, size: Int64(data.count), digest: digest, uploaded: receipt.metadata)
         let file = catalog.appendingPathComponent("\(operation).json")
         if FileManager.default.fileExists(atPath: file.path) {
             try require(try Data(contentsOf: file) == data, "Conflicting backup version. Refresh the catalog.")
         } else { try data.write(to:file,options:.withoutOverwriting) }
-        try RecoveryCatalog.recordRemote(id, for: operation, in: catalog)
+        try RecoveryCatalog.recordRemote(receipt.id, for: operation, in: catalog)
         // Keep the optional hint on this Mac, separate from the portable manifest and write grants.
         try? Data(root.deletingLastPathComponent().path.utf8).write(
             to: catalog.appendingPathComponent("origin-\(operation).txt"), options: .atomic)
