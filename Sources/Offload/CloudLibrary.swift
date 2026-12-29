@@ -375,6 +375,25 @@ import CryptoKit
         } catch { status = error.localizedDescription }
     }
 
+    func pauseAllTransfers() {
+        guard let account = book?.account else { return }
+        let pending = transfers.filter { $0.account == account && ($0.state.active || $0.state == .queued) }
+        guard !pending.isEmpty else { return }
+        do {
+            try change { book in
+                for i in book.jobs.indices where book.jobs[i].account == account && book.jobs[i].state == .queued {
+                    book.jobs[i].state = .paused
+                    book.jobs[i].detail = ""
+                }
+            }
+            if let current = pending.first(where: { $0.state.active }) {
+                control(current, .paused)
+            } else {
+                status = "Paused \(pending.count) pending transfers. They’re saved and can be resumed later."
+            }
+        } catch { status = error.localizedDescription }
+    }
+
     private func waiting(_ rule: BackupSchedule) -> String? {
         guard let conditions = rule.conditions else { return nil }
         guard signedIn, !stale, !accountUnavailable else { return "Refresh Drive to resume project protection" }

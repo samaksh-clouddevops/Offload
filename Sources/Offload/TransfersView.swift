@@ -46,6 +46,12 @@ struct TransfersView: View {
             }
             if !library.status.isEmpty { Text(library.status).foregroundStyle(.secondary) }
             historyControls
+            let pendingCount = library.transfers.count { $0.state.active || $0.state == .queued }
+            if pendingCount > 0 {
+                Button("Pause All Transfers (\(pendingCount))", systemImage: "pause.fill") {
+                    library.pauseAllTransfers()
+                }.workspaceButton()
+            }
             List {
                 BatchProgressRows(jobs: library.transfers)
                 Section("Automatic backup · while Offload is running") {
