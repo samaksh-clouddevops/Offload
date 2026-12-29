@@ -153,14 +153,17 @@ struct BackupReview: View {
                 if let available = batch.available, available < batch.bytes {
                     Text("The selection exceeds available storage. New versions may fail. Verified unchanged items need no new upload.").foregroundStyle(.orange)
                 }
-                if !finalReview {
+                if !finalReview && selection.media == nil {
                     Menu("Set destination for all…") {
                         ForEach(BackupLocation.allCases, id: \.self) { location in
                             Button(location.rawValue) { for item in batch.items { locations[item.id] = location } }
                         }
                     }
                 }
-                Text("New versions go into managed folders under the chosen destination. Changing it may require another upload. Existing backups stay in place.").font(.caption)
+                Text(selection.media == nil
+                     ? "New versions go into managed folders under the chosen destination. Existing backups stay in place."
+                     : "Offload sorts images and videos into their matching Photos and Videos folders. Originals stay on this Mac.")
+                    .font(.caption)
                 List {
                     ForEach(batch.items) { item in
                         VStack(alignment: .leading) {
@@ -175,6 +178,8 @@ struct BackupReview: View {
                             }
                             if finalReview {
                                 Label((locations[item.id] ?? .standard).rawValue, systemImage: "arrow.right.to.line")
+                            } else if selection.media != nil {
+                                Label("Suggested: " + (locations[item.id] ?? .standard).rawValue, systemImage: "sparkles")
                             } else {
                                 Picker("Destination", selection: Binding(get: { locations[item.id] ?? .standard },
                                     set: { locations[item.id] = $0 })) {

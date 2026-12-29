@@ -15,14 +15,13 @@ public enum BackupLocation: String, Codable, CaseIterable, Sendable {
 
     public static func suggested(for file: Entry) -> Self {
         if file.project != nil { return .music }
-        if file.url.pathComponents.contains("Downloads") { return .downloads }
         switch file.category {
         case "Images": return .photos
         case "Video": return .videos
         case "Audio": return .audio
         case "Documents": return .documents
         case "Archives": return .archives
-        default: return .standard
+        default: return file.url.pathComponents.contains("Downloads") ? .downloads : .standard
         }
     }
 }
